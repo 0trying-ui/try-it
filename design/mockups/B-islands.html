@@ -1,0 +1,53 @@
+<!DOCTYPE html><html><head><style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1440px;height:900px;overflow:hidden}
+  body{font-family:Inter,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01"}
+  .tile{display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:700;flex:none}
+  .caption{display:flex;height:100%;align-items:center}
+  .caption span{width:46px;height:100%;display:flex;align-items:center;justify-content:center;opacity:.8}
+  .kbd{font:500 11px Inter;padding:2px 6px;border-radius:5px;border:1px solid currentColor;opacity:.55}
+  .label{position:absolute;left:24px;bottom:20px;font:600 12px Inter;letter-spacing:.08em;text-transform:uppercase;opacity:.45}
+
+  body{background:#F6F4F1;color:#1C1917}
+  .top{height:52px;display:flex;align-items:center;padding:0 0 0 14px;position:relative}
+  .pill{display:flex;align-items:center;gap:4px;background:#fff;border-radius:14px;padding:4px;box-shadow:0 1px 2px rgba(28,25,23,.06),0 4px 16px rgba(28,25,23,.06)}
+  .tab{height:30px;display:flex;align-items:center;gap:8px;padding:0 12px 0 8px;border-radius:10px;font-size:12.5px;color:#57534E;max-width:180px;white-space:nowrap;overflow:hidden}
+  .tab span.tt{overflow:hidden;text-overflow:ellipsis}
+  .tab.active{background:#F2EEE9;color:#1C1917;font-weight:500}
+  .ib{width:30px;height:30px;border-radius:10px;display:flex;align-items:center;justify-content:center;color:#78716C}
+  .center{position:absolute;left:50%;transform:translateX(-50%)}
+  .right{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .main{display:flex;flex-direction:column;align-items:center;padding-top:150px}
+  h1{font:600 34px Inter;letter-spacing:-.02em;margin-bottom:8px}
+  .sub{color:#A8A29E;font-size:14px;margin-bottom:30px}
+  .search{width:680px;height:60px;border-radius:30px;background:#fff;display:flex;align-items:center;gap:14px;padding:0 10px 0 24px;color:#A8A29E;font-size:16px;box-shadow:0 1px 2px rgba(28,25,23,.06),0 12px 40px rgba(28,25,23,.08)}
+  .search .ph{flex:1}
+  .go{width:42px;height:42px;border-radius:21px;background:#E8743B;color:#fff;display:flex;align-items:center;justify-content:center}
+  .grid{display:grid;grid-template-columns:repeat(3,220px);gap:14px;margin-top:56px}
+  .card{background:#fff;border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:0 1px 2px rgba(28,25,23,.05)}
+  .card .t{font-size:13px;font-weight:500;line-height:1.35;height:36px;overflow:hidden}
+  .card .m{display:flex;justify-content:space-between;font-size:11.5px;color:#A8A29E}
+  .sect{font:600 11px Inter;letter-spacing:.12em;text-transform:uppercase;color:#A8A29E;margin-top:50px;margin-bottom:-38px;width:688px}
+  </style></head><body>
+  <div class="top">
+    <div class="pill"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></div>
+    <div class="pill center"><div class="tab active"><span class="tile" style="background:#E8743B;width:16px;height:16px;border-radius:5px;font-size:9px">F</span><span class="tt">New Tab</span></div><div class="tab "><span class="tile" style="background:#C2410C;width:16px;height:16px;border-radius:5px;font-size:9px">R</span><span class="tt">Rust async book</span></div><div class="tab "><span class="tile" style="background:#0EA5E9;width:16px;height:16px;border-radius:5px;font-size:9px">W</span><span class="tt">Weather — 7 day forecast</span></div><div class="tab "><span class="tile" style="background:#16A34A;width:16px;height:16px;border-radius:5px;font-size:9px">M</span><span class="tt">Recipe: miso ramen</span></div><div class="ib"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></div></div>
+    <div class="right">
+      <div class="pill"><div class="ib" style="color:#E8743B"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div><div class="ib" style="color:#22C55E"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/></svg></div><div class="ib" style="color:#A78BFA"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10z"/></svg></div><div class="ib" style="color:#38BDF8"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></div><div class="ib"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/></svg></div></div>
+      
+  <div class="caption" style="color:#57534E">
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"/></svg></span>
+  </div>
+    </div>
+  </div>
+  <div class="main">
+    <h1>Good evening</h1>
+    <div class="sub">Search the web or jump back in</div>
+    <div class="search"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="ph">Search Google or type a URL</span><div class="go"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></div></div>
+    <div class="sect">Recently visited</div>
+    <div class="grid"><div class="card"><span class="tile" style="background:#7C3AED;width:26px;height:26px;border-radius:8px;font-size:14px">T</span><div class="t">Tokio tutorial — Spawning</div><div class="m"><span>tokio.rs</span><span>2 min ago</span></div></div><div class="card"><span class="tile" style="background:#2563EB;width:26px;height:26px;border-radius:8px;font-size:14px">C</span><div class="t">Chromium Embedded Framework docs</div><div class="m"><span>bitbucket.org</span><span>18 min ago</span></div></div><div class="card"><span class="tile" style="background:#EA580C;width:26px;height:26px;border-radius:8px;font-size:14px">Y</span><div class="t">Hacker News</div><div class="m"><span>news.ycombinator.com</span><span>1 h ago</span></div></div><div class="card"><span class="tile" style="background:#16A34A;width:26px;height:26px;border-radius:8px;font-size:14px">S</span><div class="t">Miso ramen in 30 minutes</div><div class="m"><span>seriouseats.com</span><span>2 h ago</span></div></div><div class="card"><span class="tile" style="background:#0284C7;width:26px;height:26px;border-radius:8px;font-size:14px">M</span><div class="t">Windows 11 design principles</div><div class="m"><span>learn.microsoft.com</span><span>Yesterday</span></div></div><div class="card"><span class="tile" style="background:#CA8A04;width:26px;height:26px;border-radius:8px;font-size:14px">C</span><div class="t">crates.io: adblock</div><div class="m"><span>crates.io</span><span>Yesterday</span></div></div></div>
+  </div>
+  <div class="label">B · Islands — floating pills, light</div>
+  </body></html>

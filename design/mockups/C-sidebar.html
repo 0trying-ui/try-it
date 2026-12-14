@@ -1,0 +1,55 @@
+<!DOCTYPE html><html><head><style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1440px;height:900px;overflow:hidden}
+  body{font-family:Inter,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01"}
+  .tile{display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:700;flex:none}
+  .caption{display:flex;height:100%;align-items:center}
+  .caption span{width:46px;height:100%;display:flex;align-items:center;justify-content:center;opacity:.8}
+  .kbd{font:500 11px Inter;padding:2px 6px;border-radius:5px;border:1px solid currentColor;opacity:.55}
+  .label{position:absolute;left:24px;bottom:20px;font:600 12px Inter;letter-spacing:.08em;text-transform:uppercase;opacity:.45}
+
+  body{background:#141210;color:#EDE7E1;display:flex}
+  .side{width:250px;height:100%;padding:12px 10px;display:flex;flex-direction:column;gap:12px}
+  .nav{display:flex;gap:2px;color:#8A817A;align-items:center}
+  .nav span{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:7px}
+  .url{height:36px;border-radius:10px;background:#221F1C;display:flex;align-items:center;gap:8px;padding:0 12px;color:#8A817A;font-size:12.5px}
+  .exts{display:flex;gap:6px}
+  .exts span{flex:1;height:34px;border-radius:10px;background:#1C1A17;display:flex;align-items:center;justify-content:center}
+  .h{font:600 10.5px Inter;letter-spacing:.12em;text-transform:uppercase;color:#6B635C;margin:8px 8px 0}
+  .tab{height:34px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:9px;font-size:13px;color:#B5ACA4}
+  .tab.active{background:#2A2622;color:#F5EFE9}
+  .newtab{color:#8A817A}
+  .side .foot{margin-top:auto;display:flex;gap:4px;color:#6B635C}
+  .side .foot span{width:30px;height:30px;display:flex;align-items:center;justify-content:center}
+  .content{flex:1;margin:8px 8px 8px 0;border-radius:14px;background:#1B1916;position:relative;display:flex;flex-direction:column;align-items:center;padding-top:190px}
+  .capwrap{position:absolute;right:0;top:0;height:34px}
+  .search{width:600px;height:54px;border-radius:14px;background:#24211D;border:1px solid #302C27;display:flex;align-items:center;gap:14px;padding:0 18px;color:#8A817A;font-size:15.5px}
+  .chips{display:flex;gap:8px;margin-top:18px}
+  .chip{height:32px;padding:0 12px 0 8px;border-radius:16px;background:#221F1C;display:flex;align-items:center;gap:8px;font-size:12.5px;color:#C9C0B8}
+  .recent{width:600px;margin-top:40px}
+  .recent h4{font:600 10.5px Inter;letter-spacing:.12em;text-transform:uppercase;color:#6B635C;margin-bottom:8px}
+  .row{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid #24211D;font-size:13.5px}
+  .row .t{flex:1}.row .d{color:#7C736C;font-size:12.5px}
+  </style></head><body>
+  <div class="side">
+    <div class="nav"><span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></span><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></span><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></span></div>
+    <div class="url"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Search or type a URL</div>
+    <div class="exts"><span style="color:#E8743B"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span><span style="color:#22C55E"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/></svg></span><span style="color:#A78BFA"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10z"/></svg></span><span style="color:#38BDF8"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></span></div>
+    <div class="h">Tabs</div>
+    <div class="tab active"><span class="tile" style="background:#E8743B;width:18px;height:18px;border-radius:5px;font-size:10px">F</span>New Tab</div><div class="tab "><span class="tile" style="background:#C2410C;width:18px;height:18px;border-radius:5px;font-size:10px">R</span>Rust async book</div><div class="tab "><span class="tile" style="background:#0EA5E9;width:18px;height:18px;border-radius:5px;font-size:10px">W</span>Weather — 7 day forecast</div><div class="tab "><span class="tile" style="background:#16A34A;width:18px;height:18px;border-radius:5px;font-size:10px">M</span>Recipe: miso ramen</div>
+    <div class="tab newtab"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg> New tab</div>
+    <div class="foot"><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg></span><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></span><span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/></svg></span></div>
+  </div>
+  <div class="content">
+    <div class="capwrap">
+  <div class="caption" style="color:#8A817A">
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"/></svg></span>
+  </div></div>
+    <div class="search"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search Google or type a URL</span></div>
+    <div class="chips"><div class="chip"><span class="tile" style="background:#7C3AED;width:18px;height:18px;border-radius:9px;font-size:10px">T</span>tokio.rs</div><div class="chip"><span class="tile" style="background:#2563EB;width:18px;height:18px;border-radius:9px;font-size:10px">C</span>bitbucket.org</div><div class="chip"><span class="tile" style="background:#EA580C;width:18px;height:18px;border-radius:9px;font-size:10px">Y</span>news.ycombinator.com</div><div class="chip"><span class="tile" style="background:#16A34A;width:18px;height:18px;border-radius:9px;font-size:10px">S</span>seriouseats.com</div></div>
+    <div class="recent"><h4>Recent</h4><div class="row"><span class="tile" style="background:#7C3AED;width:20px;height:20px;border-radius:6px;font-size:11px">T</span><span class="t">Tokio tutorial — Spawning</span><span class="d">2 min ago</span></div><div class="row"><span class="tile" style="background:#2563EB;width:20px;height:20px;border-radius:6px;font-size:11px">C</span><span class="t">Chromium Embedded Framework docs</span><span class="d">18 min ago</span></div><div class="row"><span class="tile" style="background:#EA580C;width:20px;height:20px;border-radius:6px;font-size:11px">Y</span><span class="t">Hacker News</span><span class="d">1 h ago</span></div><div class="row"><span class="tile" style="background:#16A34A;width:20px;height:20px;border-radius:6px;font-size:11px">S</span><span class="t">Miso ramen in 30 minutes</span><span class="d">2 h ago</span></div><div class="row"><span class="tile" style="background:#0284C7;width:20px;height:20px;border-radius:6px;font-size:11px">M</span><span class="t">Windows 11 design principles</span><span class="d">Yesterday</span></div><div class="row"><span class="tile" style="background:#CA8A04;width:20px;height:20px;border-radius:6px;font-size:11px">C</span><span class="t">crates.io: adblock</span><span class="d">Yesterday</span></div></div>
+  </div>
+  <div class="label" style="color:#fff;left:280px">C · Sidebar — vertical tabs, warm dark</div>
+  </body></html>

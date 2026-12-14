@@ -1,0 +1,54 @@
+<!DOCTYPE html><html><head><style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1440px;height:900px;overflow:hidden}
+  body{font-family:Inter,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01"}
+  .tile{display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:700;flex:none}
+  .caption{display:flex;height:100%;align-items:center}
+  .caption span{width:46px;height:100%;display:flex;align-items:center;justify-content:center;opacity:.8}
+  .kbd{font:500 11px Inter;padding:2px 6px;border-radius:5px;border:1px solid currentColor;opacity:.55}
+  .label{position:absolute;left:24px;bottom:20px;font:600 12px Inter;letter-spacing:.08em;text-transform:uppercase;opacity:.45}
+
+  body{background:radial-gradient(1200px 700px at 50% 20%,#1E2230 0%,#0B0C10 70%);color:#E6E8EE}
+  .top{height:30px;display:flex;align-items:center;padding-left:14px;gap:8px}
+  .dot{height:6px;border-radius:3px;background:#3A3F4F}
+  .dot.a{width:26px;background:#E8743B}.dot.b{width:6px}
+  .top .hint{font-size:11px;color:#4B5163;margin-left:10px}
+  .top .exts{margin-left:auto;display:flex;gap:2px;opacity:.7}
+  .top .exts span{width:28px;height:28px;display:flex;align-items:center;justify-content:center}
+  .main{display:flex;flex-direction:column;align-items:center;padding-top:120px}
+  .pal{width:720px;border-radius:18px;background:rgba(22,24,32,.85);border:1px solid #2A2E3B;box-shadow:0 30px 80px rgba(0,0,0,.5);overflow:hidden}
+  .in{height:62px;display:flex;align-items:center;gap:14px;padding:0 22px;font-size:18px;color:#F2F3F7;border-bottom:1px solid #232634}
+  .in .cur{width:2px;height:22px;background:#E8743B;margin-left:-10px}
+  .in .ph{color:#5C6275;flex:1}
+  .grp{padding:8px}
+  .gh{font:600 10.5px Inter;letter-spacing:.12em;text-transform:uppercase;color:#5C6275;padding:8px 14px 6px}
+  .it{display:flex;align-items:center;gap:12px;height:40px;padding:0 14px;border-radius:10px;font-size:13.5px;color:#C9CDD8}
+  .it.sel{background:#232737;color:#fff}
+  .it .r{margin-left:auto;font-size:12px;color:#5C6275}
+  .ico{width:22px;height:22px;border-radius:6px;background:#232737;display:flex;align-items:center;justify-content:center;color:#9AA0B4}
+  .foot{display:flex;gap:18px;padding:12px 22px;border-top:1px solid #232634;font-size:11.5px;color:#5C6275}
+  .foot b{font-weight:500;color:#8A90A3}
+  </style></head><body>
+  <div class="top"><span class="dot a"></span><span class="dot b"></span><span class="dot b"></span><span class="dot b"></span><span class="hint">4 tabs · Ctrl K for everything</span>
+    <div class="exts"><span style="color:#E8743B"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span><span style="color:#22C55E"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/></svg></span><span style="color:#A78BFA"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10z"/></svg></span><span style="color:#38BDF8"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></span></div>
+  <div class="caption" style="color:#6B7186">
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span>
+    <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"/></svg></span>
+  </div></div>
+  <div class="main"><div class="pal">
+    <div class="in"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="cur"></span><span class="ph">Search Google, type a URL, or a command…</span><span class="kbd">Ctrl K</span></div>
+    <div class="grp"><div class="gh">Open tabs</div>
+      <div class="it sel"><span class="tile" style="background:#C2410C;width:22px;height:22px;border-radius:6px;font-size:12px">R</span>Rust async book<span class="r">Switch to tab ↵</span></div><div class="it "><span class="tile" style="background:#0EA5E9;width:22px;height:22px;border-radius:6px;font-size:12px">W</span>Weather — 7 day forecast<span class="r">Switch to tab ↵</span></div><div class="it "><span class="tile" style="background:#16A34A;width:22px;height:22px;border-radius:6px;font-size:12px">M</span>Recipe: miso ramen<span class="r">Switch to tab ↵</span></div>
+    </div>
+    <div class="grp" style="padding-top:0"><div class="gh">Recent</div>
+      <div class="it"><span class="tile" style="background:#7C3AED;width:22px;height:22px;border-radius:6px;font-size:12px">T</span>Tokio tutorial — Spawning<span class="r">tokio.rs · 2 min ago</span></div><div class="it"><span class="tile" style="background:#2563EB;width:22px;height:22px;border-radius:6px;font-size:12px">C</span>Chromium Embedded Framework docs<span class="r">bitbucket.org · 18 min ago</span></div><div class="it"><span class="tile" style="background:#EA580C;width:22px;height:22px;border-radius:6px;font-size:12px">Y</span>Hacker News<span class="r">news.ycombinator.com · 1 h ago</span></div><div class="it"><span class="tile" style="background:#16A34A;width:22px;height:22px;border-radius:6px;font-size:12px">S</span>Miso ramen in 30 minutes<span class="r">seriouseats.com · 2 h ago</span></div>
+    </div>
+    <div class="grp" style="padding-top:0"><div class="gh">Actions</div>
+      <div class="it"><span class="ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4a2 2 0 1 1 4 0v2h4v4h-2a2 2 0 1 0 0 4h2v4h-4v-2a2 2 0 1 0-4 0v2H6v-4h2a2 2 0 1 0 0-4H6V6h4z"/></svg></span>Extensions<span class="r">Ctrl Shift E</span></div>
+      <div class="it"><span class="ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></span>New private window<span class="r">Ctrl Shift N</span></div>
+    </div>
+    <div class="foot"><span><b>↑↓</b> move</span><span><b>↵</b> open</span><span><b>Tab</b> switch group</span><span><b>Esc</b> close</span></div>
+  </div></div>
+  <div class="label" style="color:#fff">D · Zen — hidden chrome, command palette</div>
+  </body></html>
