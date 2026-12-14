@@ -1,4 +1,4 @@
-//! Draws Ferrum's floating block: window buttons on top, the search bar, and the
+//! Draws Plume's floating block: window buttons on top, the search bar, and the
 //! tab strip attached under it. Returns what the user did; the caller applies it.
 
 use crate::theme::{self as t, rgb};
@@ -6,7 +6,7 @@ use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense,
     Shadow, Stroke, StrokeKind, TextFormat, Ui, Vec2,
 };
-use ferrum_core::tabs::{TabId, TabStrip};
+use plume_core::tabs::{TabId, TabStrip};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {

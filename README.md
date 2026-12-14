@@ -1,6 +1,8 @@
-# Ferrum
+# Plume
 
 A fast, minimal browser written in Rust.
+
+**Windows download:** open the [Actions tab](../../actions), click the latest green "Build" run, and download **Plume-windows-x64** at the bottom (a zip containing `Plume.exe`).
 
 **Status:** early. The window, search bar (not working yet), window buttons and tabs work.
 Web pages (Chromium engine through CEF) come next.
@@ -8,8 +10,8 @@ Web pages (Chromium engine through CEF) come next.
 ## Run
 
 ```bash
-cargo run -p ferrum-app            # one "New Tab"
-cargo run -p ferrum-app -- --demo  # the four tabs from the design mockup
+cargo run -p plume-app            # one "New Tab"
+cargo run -p plume-app -- --demo  # the four tabs from the design mockup
 ```
 
 Linux needs `libxkbcommon-x11-0` and an OpenGL driver.
@@ -28,8 +30,8 @@ Linux needs `libxkbcommon-x11-0` and an OpenGL driver.
 
 | Path | What |
 |---|---|
-| `crates/ferrum-core` | Browser logic without UI (tab model + tests) |
-| `crates/ferrum-app` | The app window (Rust, egui) |
+| `crates/plume-core` | Browser logic without UI (tab model + tests) |
+| `crates/plume-app` | The app window (Rust, egui) |
 | `design/` | Mockups and the scripts that render them |
 
-Fonts: Inter, SIL Open Font License (`crates/ferrum-app/assets/fonts/OFL.txt`).
+Fonts: Inter, SIL Open Font License (`crates/plume-app/assets/fonts/OFL.txt`).

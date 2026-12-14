@@ -6,13 +6,13 @@ mod theme;
 
 use chrome::{Action, ChromeState};
 use eframe::egui::{self, ViewportCommand};
-use ferrum_core::tabs::{CloseOutcome, TabStrip};
+use plume_core::tabs::{CloseOutcome, TabStrip};
 
-struct Ferrum {
+struct Plume {
     tabs: TabStrip,
 }
 
-impl Ferrum {
+impl Plume {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let mut tabs = TabStrip::new();
@@ -52,7 +52,7 @@ impl Ferrum {
     }
 }
 
-impl eframe::App for Ferrum {
+impl eframe::App for Plume {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let (focused, maximized) =
@@ -78,13 +78,13 @@ fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Ferrum")
-            .with_app_id("ferrum")
+            .with_title("Plume")
+            .with_app_id("plume")
             .with_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_min_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_decorations(false)
             .with_transparent(true),
         ..Default::default()
     };
-    eframe::run_native("Ferrum", options, Box::new(move |cc| Ok(Box::new(Ferrum::new(cc, demo)))))
+    eframe::run_native("Plume", options, Box::new(move |cc| Ok(Box::new(Plume::new(cc, demo)))))
 }

@@ -1,4 +1,4 @@
-//! Colours, sizes and fonts for Ferrum's dark theme (from design/components/current-design.png).
+//! Colours, sizes and fonts for Plume's dark theme (from design/components/current-design.png).
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;

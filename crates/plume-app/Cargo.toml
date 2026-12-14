@@ -1,9 +1,9 @@
 [package]
-name = "ferrum-app"
+name = "plume-app"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-ferrum-core = { version = "0.1.0", path = "../ferrum-core" }
+plume-core = { version = "0.1.0", path = "../plume-core" }

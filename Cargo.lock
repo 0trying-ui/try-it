@@ -634,18 +634,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrum-app"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "ferrum-core",
-]
-
-[[package]]
-name = "ferrum-core"
-version = "0.1.0"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1689,6 +1677,18 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "plume-app"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "plume-core",
+]
+
+[[package]]
+name = "plume-core"
+version = "0.1.0"
 
 [[package]]
 name = "png"
