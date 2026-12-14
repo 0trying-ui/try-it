@@ -1,0 +1,3 @@
+[env]
+# Chromium (CEF) is downloaded here once on the first Windows build, and reused after.
+CEF_PATH = { value = "third_party/cef", relative = true }

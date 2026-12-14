@@ -10,7 +10,6 @@ pub fn rgb(hex: u32) -> Color32 {
 // Search bar
 pub const BAR_FILL: u32 = 0x1A1B1F;
 pub const BAR_BORDER: u32 = 0x2C2D33;
-pub const BAR_TEXT: u32 = 0x8B8B94;
 
 // Tab strip
 pub const STRIP_FILL: u32 = 0x141518;
@@ -19,34 +18,39 @@ pub const TAB_HOVER_FILL: u32 = 0x1D1E22;
 pub const TAB_TEXT: u32 = 0x8B8B94;
 pub const TAB_ACTIVE_TEXT: u32 = 0xF4F4F5;
 
-// Window buttons (macOS colours, Windows order)
-pub const BTN_MIN: u32 = 0xFEBC2E;
-pub const BTN_MAX: u32 = 0x28C840;
-pub const BTN_CLOSE: u32 = 0xFF5F57;
-pub const BTN_INACTIVE: u32 = 0x3A3B40;
+pub const ACCENT: u32 = 0xE8743B; // focus ring around the field you're typing in
+pub const PILL_FILL: u32 = 0x1F2025; // address pill in the one-row layout
+// Letter tiles: quiet greys, like Search; the active tab's tile is a touch lighter.
+pub const TILE_FILL: u32 = 0x2C2D33;
+pub const TILE_ACTIVE_FILL: u32 = 0x3A3B40;
+
+// Window buttons (Windows-style minimize and close marks)
+pub const BTN_GLYPH: u32 = 0xC8C8CC;
 
 
 // Layout, in points
 pub const PAD: f32 = 24.0; // room around the block for its shadow
 pub const BLOCK_W: f32 = 640.0;
-pub const BTN_D: f32 = 14.0;
-pub const BTN_GAP: f32 = 9.0;
-pub const BTN_ROW_GAP: f32 = 10.0;
+pub const BTN_D: f32 = 10.0; // size of the - and x marks
+pub const BTN_GAP: f32 = 26.0;
 pub const BAR_H: f32 = 56.0;
 pub const STRIP_H: f32 = 46.0;
+pub const MIN_TAB_W: f32 = 110.0; // narrower than this and the tab strip scrolls instead
 pub const RADIUS: u8 = 16;
+pub const ROW_H: f32 = 40.0; // the one row above an open page (thin, like Helium's compact layout)
+pub const PILL_W: f32 = 300.0;
+/// With a page open the window grows to this share of the screen, centred.
+pub const PAGE_SCREEN_SHARE: f32 = 0.8;
+pub const GROW_SECS: f32 = 0.28;
 
 pub const WINDOW_W: f32 = BLOCK_W + 2.0 * PAD;
-pub const WINDOW_H: f32 = PAD + BTN_D + BTN_ROW_GAP + BAR_H + STRIP_H + PAD + 8.0;
+pub const WINDOW_H: f32 = PAD + BAR_H + STRIP_H + PAD + 8.0;
 
 pub const MEDIUM: &str = "inter-medium";
 pub const SEMIBOLD: &str = "inter-semibold";
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
-}
-pub fn medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
@@ -75,10 +79,72 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// A stable colour for a site's letter tile, picked from its title.
-pub fn tile_color(seed: &str) -> Color32 {
-    const PALETTE: [u32; 8] =
-        [0xC2410C, 0x0EA5E9, 0x16A34A, 0xEA580C, 0x7C3AED, 0x2563EB, 0xCA8A04, 0xDB2777];
-    let h = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    rgb(PALETTE[(h as usize) % PALETTE.len()])
+/// Colours for the top row. Dark by default; with a page open it takes the colour of the
+/// page's top edge (like Firefox's "Adaptive Tab Bar Color"), with dark text on light pages.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub row: Color32,
+    pub text: Color32,
+    pub dim: Color32,
+    pub glyph: Color32,
+    pub line: Color32,
+    pub active: Color32,
+    pub hover: Color32,
+    pub pill: Color32,
+    pub tile: Color32,
+    pub tile_active: Color32,
+}
+
+impl Palette {
+    pub fn dark() -> Self {
+        Palette {
+            row: rgb(STRIP_FILL),
+            text: rgb(TAB_ACTIVE_TEXT),
+            dim: rgb(TAB_TEXT),
+            glyph: rgb(BTN_GLYPH),
+            line: rgb(BAR_BORDER),
+            active: rgb(TAB_ACTIVE_FILL),
+            hover: rgb(TAB_HOVER_FILL),
+            pill: rgb(PILL_FILL),
+            tile: rgb(TILE_FILL),
+            tile_active: rgb(TILE_ACTIVE_FILL),
+        }
+    }
+
+    /// Everything mixed from the row colour toward dark or light ink, so it fits any colour.
+    pub fn on(row: Color32) -> Self {
+        if row == rgb(STRIP_FILL) {
+            return Self::dark();
+        }
+        let lum = 0.2126 * row.r() as f32 + 0.7152 * row.g() as f32 + 0.0722 * row.b() as f32;
+        let ink = if lum > 150.0 { rgb(BAR_FILL) } else { rgb(TAB_ACTIVE_TEXT) };
+        let mix = |a: f32| {
+            let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * a).round() as u8;
+            Color32::from_rgb(m(row.r(), ink.r()), m(row.g(), ink.g()), m(row.b(), ink.b()))
+        };
+        Palette {
+            row,
+            text: ink,
+            dim: mix(0.55),
+            glyph: mix(0.8),
+            line: mix(0.1),
+            active: mix(0.1),
+            hover: mix(0.05),
+            pill: mix(0.07),
+            tile: mix(0.14),
+            tile_active: mix(0.22),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ink_contrasts_with_row() {
+        assert_eq!(Palette::on(Color32::WHITE).text, rgb(BAR_FILL));
+        assert_eq!(Palette::on(rgb(0x0D1117)).text, rgb(TAB_ACTIVE_TEXT));
+        assert_eq!(Palette::on(rgb(STRIP_FILL)).active, rgb(TAB_ACTIVE_FILL));
+    }
 }

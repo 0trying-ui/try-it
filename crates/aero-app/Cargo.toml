@@ -10,4 +10,5 @@ aero-core = { version = "0.1.0", path = "../aero-core" }
 
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+cef = { version = "158.1.1", default-features = false } # sandbox off: on Windows it needs a separate bootstrap.exe
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

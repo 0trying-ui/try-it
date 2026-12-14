@@ -153,6 +153,16 @@ impl TabStrip {
         }
     }
 
+    pub fn set_url(&mut self, id: TabId, url: &str) -> bool {
+        match self.index_of(id) {
+            Some(i) => {
+                self.tabs[i].url = url.to_owned();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn index_of(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }

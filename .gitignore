@@ -1,2 +1,5 @@
 /target
 node_modules/
+/third_party/
+# Personal screenshots (may show account pictures)
+/design/components/ref/
