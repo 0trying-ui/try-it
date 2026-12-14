@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod chrome;
+mod platform;
 mod theme;
 
 use chrome::{Action, ChromeState};
@@ -10,6 +11,8 @@ use aero_core::tabs::{CloseOutcome, TabStrip};
 
 struct Aero {
     tabs: TabStrip,
+    /// OS window tweaks are applied once, on the first frame.
+    window_styled: bool,
 }
 
 impl Aero {
@@ -25,7 +28,7 @@ impl Aero {
             tabs.open("Hacker News", "");
             tabs.activate(first);
         }
-        Self { tabs }
+        Self { tabs, window_styled: false }
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
@@ -53,11 +56,22 @@ impl Aero {
 }
 
 impl eframe::App for Aero {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !self.window_styled {
+            self.window_styled = true;
+            #[cfg(windows)]
+            if let Some(window) = frame.winit_window() {
+                platform::make_window_invisible_around_content(window);
+            }
+            #[cfg(not(windows))]
+            let _ = frame;
+        }
         let ctx = ui.ctx().clone();
         let (focused, maximized) =
             ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().maximized.unwrap_or(false)));
-        let state = ChromeState { tabs: &self.tabs, window_focused: focused, maximized };
+        // Pages can't open yet; when they can, this becomes "the active tab shows a page".
+        let page_open = self.tabs.active().is_some_and(|t| !t.url.is_empty());
+        let state = ChromeState { tabs: &self.tabs, window_focused: focused, maximized, page_open };
 
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.tabs, &mut actions);

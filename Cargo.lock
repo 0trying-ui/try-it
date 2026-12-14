@@ -23,6 +23,8 @@ version = "0.1.0"
 dependencies = [
  "aero-core",
  "eframe",
+ "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]

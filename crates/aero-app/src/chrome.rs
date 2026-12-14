@@ -23,6 +23,9 @@ pub struct ChromeState<'a> {
     pub tabs: &'a TabStrip,
     pub window_focused: bool,
     pub maximized: bool,
+    /// True once a web page is showing. Until then Aero is just the floating
+    /// search bar, so there is nothing to maximize and that button is hidden.
+    pub page_open: bool,
 }
 
 /// Lays out and paints everything inside `area` (the window's content rect).
@@ -30,9 +33,11 @@ pub fn show(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>
     // The block keeps its designed width and sits centred at the top.
     let left = area.center().x - t::BLOCK_W / 2.0;
     let top = area.top() + t::PAD;
+    let n_buttons = if st.page_open { 3.0 } else { 2.0 };
+    let row_w = n_buttons * t::BTN_D + (n_buttons - 1.0) * t::BTN_GAP;
     let buttons = Rect::from_min_size(
-        Pos2::new(left + t::BLOCK_W - 6.0 - (3.0 * t::BTN_D + 2.0 * t::BTN_GAP), top),
-        Vec2::new(3.0 * t::BTN_D + 2.0 * t::BTN_GAP, t::BTN_D),
+        Pos2::new(left + t::BLOCK_W - 6.0 - row_w, top),
+        Vec2::new(row_w, t::BTN_D),
     );
     let bar = Rect::from_min_size(
         Pos2::new(left, buttons.bottom() + t::BTN_ROW_GAP),
@@ -48,18 +53,19 @@ pub fn show(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>
     );
 
     window_buttons(ui, buttons, st, out);
-    search_bar(ui, bar, out);
+    search_bar(ui, bar, st.page_open, out);
     tab_strip(ui, strip, st.tabs, out);
 }
 
 fn window_buttons(ui: &mut Ui, row: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     // Each button gets a hit area bigger than its 14px circle, so it is easy to click.
     let group_hovered = ui.rect_contains_pointer(row.expand(6.0));
-    let specs = [
-        (t::BTN_MIN, Action::Minimize, Glyph::Minimize),
-        (t::BTN_MAX, Action::ToggleMaximize, if st.maximized { Glyph::Restore } else { Glyph::Maximize }),
-        (t::BTN_CLOSE, Action::Close, Glyph::Close),
-    ];
+    let mut specs = vec![(t::BTN_MIN, Action::Minimize, Glyph::Minimize)];
+    if st.page_open {
+        let glyph = if st.maximized { Glyph::Restore } else { Glyph::Maximize };
+        specs.push((t::BTN_MAX, Action::ToggleMaximize, glyph));
+    }
+    specs.push((t::BTN_CLOSE, Action::Close, Glyph::Close));
     for (i, (color, action, glyph)) in specs.into_iter().enumerate() {
         let c = Pos2::new(row.left() + t::BTN_D / 2.0 + i as f32 * (t::BTN_D + t::BTN_GAP), row.center().y);
         let hit = Rect::from_center_size(c, Vec2::splat(t::BTN_D + t::BTN_GAP));
@@ -113,13 +119,13 @@ fn draw_glyph(ui: &Ui, c: Pos2, g: Glyph, color: Color32) {
     }
 }
 
-fn search_bar(ui: &mut Ui, bar: Rect, out: &mut Vec<Action>) {
+fn search_bar(ui: &mut Ui, bar: Rect, page_open: bool, out: &mut Vec<Action>) {
     // Searching comes later; for now the bar is where you grab and move the window.
     let resp = ui.interact(bar, Id::unique("search-bar"), Sense::click_and_drag());
     if resp.drag_started() {
         out.push(Action::StartDrag);
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && page_open {
         out.push(Action::ToggleMaximize);
     }
 
