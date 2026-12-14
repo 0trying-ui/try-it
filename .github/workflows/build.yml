@@ -17,17 +17,17 @@ jobs:
       - run: cargo test --workspace
 
   windows:
-    name: Plume.exe (Windows)
+    name: Aero.exe (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p plume-app
+      - run: cargo build --release -p aero-app
       - name: Rename
         shell: bash
-        run: mkdir dist && cp target/release/plume-app.exe dist/Plume.exe
+        run: mkdir dist && cp target/release/aero-app.exe dist/Aero.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Plume-windows-x64
-          path: dist/Plume.exe
+          name: Aero-windows-x64
+          path: dist/Aero.exe

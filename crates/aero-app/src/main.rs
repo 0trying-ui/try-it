@@ -6,13 +6,13 @@ mod theme;
 
 use chrome::{Action, ChromeState};
 use eframe::egui::{self, ViewportCommand};
-use plume_core::tabs::{CloseOutcome, TabStrip};
+use aero_core::tabs::{CloseOutcome, TabStrip};
 
-struct Plume {
+struct Aero {
     tabs: TabStrip,
 }
 
-impl Plume {
+impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let mut tabs = TabStrip::new();
@@ -52,7 +52,7 @@ impl Plume {
     }
 }
 
-impl eframe::App for Plume {
+impl eframe::App for Aero {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let (focused, maximized) =
@@ -78,13 +78,13 @@ fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Plume")
-            .with_app_id("plume")
+            .with_title("Aero")
+            .with_app_id("aero")
             .with_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_min_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_decorations(false)
             .with_transparent(true),
         ..Default::default()
     };
-    eframe::run_native("Plume", options, Box::new(move |cc| Ok(Box::new(Plume::new(cc, demo)))))
+    eframe::run_native("Aero", options, Box::new(move |cc| Ok(Box::new(Aero::new(cc, demo)))))
 }
