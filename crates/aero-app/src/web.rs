@@ -994,6 +994,30 @@ mod imp {
             self.shared.blocker.borrow().is_off(url)
         }
 
+        /// The engine's own programs: all but the ones pages run in.
+        pub fn helpers(&self) -> Vec<u32> {
+            let Env::Ready(env) = &self.env else { return Vec::new() };
+            let read = || -> windows::core::Result<Vec<u32>> {
+                let list = unsafe { env.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()? };
+                let mut n = 0;
+                unsafe { list.Count(&mut n)? };
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let (mut id, mut kind) = (0, COREWEBVIEW2_PROCESS_KIND::default());
+                    unsafe {
+                        let info = list.GetValueAtIndex(i)?;
+                        info.ProcessId(&mut id)?;
+                        info.Kind(&mut kind)?;
+                    }
+                    if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                        out.push(id as u32);
+                    }
+                }
+                Ok(out)
+            };
+            read().unwrap_or_default()
+        }
+
         /// Changes blocking for all requests. Loaded pages refresh when they are shown.
         pub fn set_blocking(&mut self, on: bool) {
             let mut blocker = self.shared.blocker.borrow_mut();
@@ -1507,6 +1531,9 @@ mod imp_stub {
         }
         pub fn toggle_blocking(&mut self, _tab: TabId, _url: &str) {}
         pub fn set_blocking(&mut self, _on: bool) {}
+        pub fn helpers(&self) -> Vec<u32> {
+            Vec::new()
+        }
         pub fn set_extensions(&mut self, _wanted: Vec<(String, bool)>) {}
     }
 }

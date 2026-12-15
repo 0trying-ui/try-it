@@ -146,6 +146,24 @@ pub fn is_minimized(_hwnd: isize) -> bool {
     false
 }
 
+/// Hands the memory a program isn't using back to Windows; what it does use comes straight back as
+/// it's touched. Starting up leaves a lot behind: the graphics driver alone about 50 MB in Aero.
+#[cfg(windows)]
+pub fn hand_back_memory(program: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, SetProcessWorkingSetSize, PROCESS_SET_QUOTA};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_QUOTA, 0, program);
+        if !handle.is_null() {
+            SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hand_back_memory(_program: u32) {}
+
 /// Whether the main mouse button is held, whichever window has the mouse.
 #[cfg(windows)]
 pub fn mouse_held() -> bool {

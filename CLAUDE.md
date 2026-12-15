@@ -92,13 +92,14 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Extensions (puzzle piece left of settings, on the block and the page row; `chrome::extensions_panel`): on an extension's Chrome Web Store page the list offers "Add …". Aero downloads and unpacks it, says in plain words whether it can see every site, and asks. On/off, Open (its popup or options page, in a tab), Remove. `give_extensions` in `web.rs` makes the engine match `extensions.txt`; the engine also lists its own built-in ones, which are left alone (no folder in `Extensions\`). Not yet: updates, popups that act on the current tab, per-extension buttons.
 - Memory, total with the engine's helper programs (15 Dec 2026, evening; "before" is the same day). **Low memory is the person's main goal, and they look at WebView2's share, so always give totals with it**; measure before and after anything that could change it. Runs of the same page differ by up to 30 MB.
 
-  | | before | now | "Use less memory" |
-  |---|---|---|---|
-  | Nothing open (no engine) | 66–71 | 71 | 71 |
-  | Google results | ~434 | ~373 | ~341 |
-  | Wikipedia | ~275 | ~247 | ~220 |
-  | Then a new tab (page hidden) | ~207 | 134–186 | 130–190 |
-  | Then minimized | same as open | 135–185 | ~189 |
+  | | at first | lighter drawing | + handing memory back (now) | Chrome |
+  |---|---|---|---|---|
+  | Nothing open (no engine) | 66–71 | 71 | 4–10 | 191 (its new tab) |
+  | Google results | ~434 | ~373 | ~205 | not comparable (robot check) |
+  | Wikipedia | ~275 | ~247 | ~115 | 226 |
+  | Then a new tab (page hidden) | ~207 | 134–186 | 62–97 | |
+
+  Handing back (`tidy_at` in `main.rs`, `platform::hand_back_memory`): 5 s after starting and after each page load, Aero and the engine's helpers (not the pages' own programs) give unused memory back to Windows. Aero's own 71 MB was 52 MB graphics driver, hardly touched after start-up. It lowers memory in use, what Task Manager shows; what's *reserved* stays (Aero ~104 MB). After 20 s of scrolling it was still 51–54 MB instead of 167, at 60 fps, worst frame 34 ms. With it, "Use less memory" no longer shows a gain with one page open; it still lets go of old tabs sooner.
 
   What helped: `--disable-gpu-rasterization` as standard (scrolling stays 60 fps), and hiding the page while minimized (`App::logic`, as `ui` doesn't run then). What didn't: asking the visible page for low memory, smaller or no JavaScript compilers, a small graphics budget, merging helper programs. The rest is the page itself. Allowing extensions costs nothing; a tiny one adds 10–15 MB.
 - Only one Aero runs per data folder (`platform::OnlyAero`, a named lock): starting it again shows the open window, also when minimized. `--demo` is exempt, and a scratch `LOCALAPPDATA` has its own lock.

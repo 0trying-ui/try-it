@@ -40,6 +40,8 @@ struct Aero {
     /// The tabs of a window closed moments ago, as saved text. Closing the windows one after the
     /// other is how you quit, so they're kept with the last window's.
     just_closed: Option<(Instant, String)>,
+    /// When to hand unused memory back to Windows: a little after starting, and after each page load.
+    tidy_at: Option<Instant>,
     icon: std::sync::Arc<egui::IconData>,
     web: Web,
     sites: Sites,
@@ -241,6 +243,7 @@ impl Aero {
             inbox: Vec::new(),
             moves: Vec::new(),
             just_closed: None,
+            tidy_at: Some(Instant::now() + TIDY_AFTER),
             icon: std::sync::Arc::new(icon()),
             sites: if demo { Sites::default() } else { Sites::from_text(&std::fs::read_to_string(sites_file()).unwrap_or_default()) },
             downloads: Vec::new(),
@@ -720,6 +723,9 @@ impl Aero {
                 if on && self.win.find.is_some_and(|f| f.0 == tab) {
                     self.stop_finding();
                 }
+                if !on {
+                    self.tidy_at = Some(Instant::now() + TIDY_AFTER);
+                }
                 let page = self.pages.entry(tab).or_default();
                 page.loading = on.then(|| page.loading.unwrap_or_else(Instant::now));
             }
@@ -1181,6 +1187,9 @@ fn page_rect_px(ctx: &egui::Context) -> PxRect {
     PxRect { x: 0, y: top, w: (size.x * ppp).round() as i32, h: ((size.y * ppp).round() as i32 - top).max(0) }
 }
 
+/// Starting up and loading a page are over by then.
+const TIDY_AFTER: Duration = Duration::from_secs(5);
+
 /// Where on a window the mouse holds it after tearing a tab off: on that tab.
 fn grip(page: bool) -> Vec2 {
     if page { Vec2::new(130.0, theme::ROW_H / 2.0) } else { Vec2::new(theme::PAD + 60.0, theme::PAD + theme::BAR_H + theme::STRIP_H / 2.0) }
@@ -1237,6 +1246,14 @@ impl eframe::App for Aero {
         self.inbox.clear(); // for tabs closed meanwhile
         self.change_windows(&ctx, frame);
         self.save_session(false);
+        if let Some(wait) = self.tidy_at.map(|t| t.saturating_duration_since(Instant::now())) {
+            if wait.is_zero() {
+                self.tidy_at = None;
+                self.web.helpers().into_iter().chain([std::process::id()]).for_each(platform::hand_back_memory);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
