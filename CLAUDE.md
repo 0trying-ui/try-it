@@ -77,7 +77,7 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Tabs animate: slide to new places, a new tab grows in, the active highlight slides (`TAB_SECS` 0.16 s).
 - Ad blocker: EasyList + EasyPrivacy + Fanboy cookie list. Network requests blocked (403), plus cosmetic hiding of leftover ad boxes and cookie banners. "N blocked" label in the row; click it to turn blocking off for that site ("Blocking off"), saved in `Filters\off-sites.txt`.
 - Error pages: offline, site not answering, page crashed (other tabs fine), unsafe certificate (Go back / quiet "Continue anyway"). Buttons carry a per-run secret so web pages can't press them. If the engine's main process dies, pages are remade when shown. Crash of Aero itself → message box + `crash.log`; tabs are saved every 3 s so they come back.
-- Shortcuts, also while a page has the keyboard (WebView2 `AcceleratorKeyPressed`): Ctrl+T/W/L/Tab/Shift+Tab/1–9, Alt+← back, Alt+→ forward, F5 / Ctrl+R reload. No forward/reload buttons on purpose (like Search).
+- Shortcuts, also while a page has the keyboard (WebView2 `AcceleratorKeyPressed`): Ctrl+T/W/L/Tab/Shift+Tab/1–9, Ctrl+Shift+T brings back closed tabs (up to 25, where they were), Ctrl+F finds in the page (the engine's own find; the box takes the address pill's place, Enter / Shift+Enter next / previous, Esc closes), Ctrl+L selects the whole address, Alt+← back, Alt+→ forward, F5 / Ctrl+R reload. No forward/reload buttons on purpose (like Search).
 - Back: a quiet grey ‹ left of the address pill; dim when the page can't go back.
 - Links that open a new window (`target=_blank`, sign-in popups) open as Aero tabs; popups not started by a click are blocked (WebView2 has Edge's popup blocker off).
 - Sleeping tabs: hidden tabs ask for low memory; after 5 min hidden they're paused, after 30 min let go (reload when opened). Not while playing sound.
@@ -92,7 +92,8 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - The Claude Security scan couldn't run here (needs the Workflow tool); a manual check fixed popup spam and pinned the list download to Windows' curl over HTTPS only.
 
 ## Not done yet (agreed plan, in order)
-1. History, bookmarks, downloads UI, find in page, zoom, print, devtools.
+1. Waiting for the person to pick from `design/components/{suggestions,downloads,passwords}-variants.png`: suggestions while typing (needs a history list), downloads, and saved passwords imported once from a Firefox CSV export (encrypted with Windows' DPAPI; never read Firefox's own password files).
+   Then history, bookmarks, zoom, print, devtools.
 2. Extensions. WebView2 can load unpacked Chrome extensions (`AreBrowserExtensionsEnabled` + `Profile7::AddBrowserExtension`), but has no Web Store install: Aero would download and unpack the .crx itself. Firefox add-ons through a best-effort compatibility layer.
 3. Private windows.
 4. Profiles and a password manager; **own sync server** (the person chose this over folder sync).

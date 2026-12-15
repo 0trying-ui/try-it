@@ -27,6 +27,8 @@ struct Aero {
     /// Text typed in the search bar or address pill.
     input: String,
     focus_input: bool,
+    /// Finding in this tab's page: the selected match and how many. `input` holds the text.
+    find: Option<(TabId, i32, i32)>,
     web: Web,
     /// Aero's own window, which the pages are placed inside (Windows HWND; 0 elsewhere).
     hwnd: isize,
@@ -120,6 +122,7 @@ impl Aero {
             window_styled: false,
             input: String::new(),
             focus_input: true,
+            find: None,
             web: Web::new(&cc.egui_ctx),
             hwnd: 0,
             layout_page: false,
@@ -137,6 +140,10 @@ impl Aero {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         let active = self.tabs.active().map(|t| t.id);
+        // Going anywhere else ends finding.
+        if matches!(action, Action::ActivateTab(_) | Action::CloseTab(_) | Action::NewTab | Action::ReopenTab | Action::FocusAddress | Action::Login) {
+            self.stop_finding();
+        }
         match action {
             Action::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
             Action::ToggleMaximize => {
@@ -154,6 +161,32 @@ impl Aero {
                 self.tabs.open_new_tab();
                 self.input.clear();
                 self.focus_input = true;
+            }
+            Action::ReopenTab => {
+                if let Some(id) = self.tabs.reopen() {
+                    self.input.clear();
+                    // Its page loads once the tab is shown, like a tab from last time.
+                    let png = self.tabs.active().and_then(|t| icon_file(&t.url)).and_then(|f| std::fs::read(f).ok());
+                    self.pages.entry(id).or_default().icon = png.and_then(|p| icon_texture(ctx, &p));
+                }
+            }
+            Action::Find => {
+                if let (Some(tab), true) = (active, self.layout_page && self.grow.is_none()) {
+                    if self.find.is_none() {
+                        self.input.clear();
+                        self.find = Some((tab, 0, 0));
+                    }
+                    self.focus_input = true;
+                }
+            }
+            Action::FindText(text) => active.into_iter().for_each(|t| {
+                self.find = Some((t, 0, 0));
+                self.web.find(t, &text);
+            }),
+            Action::FindNext(forward) => active.into_iter().for_each(|t| self.web.find_next(t, forward)),
+            Action::FindClose => {
+                self.stop_finding();
+                active.into_iter().for_each(|t| self.web.focus(t));
             }
             Action::FocusAddress => self.focus_input = true,
             Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
@@ -186,6 +219,13 @@ impl Aero {
         self.web.navigate(self.hwnd, tab, url);
     }
 
+    fn stop_finding(&mut self) {
+        if let Some((tab, ..)) = self.find.take() {
+            self.web.find(tab, "");
+            self.input.clear();
+        }
+    }
+
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
         self.web.close(id);
         self.pages.remove(&id);
@@ -204,7 +244,15 @@ impl Aero {
                 self.tabs.set_url(tab, &url);
             }
             WebEvent::History { tab, back } => self.pages.entry(tab).or_default().can_go_back = back,
+            WebEvent::Found(tab, at, of) => {
+                if let Some(f) = self.find.as_mut().filter(|f| f.0 == tab) {
+                    *f = (tab, at, of);
+                }
+            }
             WebEvent::Loading(tab, on) => {
+                if on && self.find.is_some_and(|f| f.0 == tab) {
+                    self.stop_finding();
+                }
                 let page = self.pages.entry(tab).or_default();
                 page.loading = on.then(|| page.loading.unwrap_or_else(Instant::now));
             }
@@ -219,6 +267,7 @@ impl Aero {
                 self.pages.entry(tab).or_default().icon = icon;
             }
             WebEvent::Popup(popup, url) => {
+                self.stop_finding();
                 let id = self.tabs.open(&address::display_parts(&url).0, &url);
                 self.web.adopt(popup, id);
             }
@@ -449,6 +498,7 @@ impl eframe::App for Aero {
             page: self.page_amount(),
             growing: self.grow.as_ref().is_some_and(|g| g.to_page),
             focus_input: self.focus_input,
+            find: self.find.filter(|f| active.as_ref().is_some_and(|a| a.0 == f.0)).map(|f| (f.1, f.2)),
             can_go_back: page.is_some_and(|p| p.can_go_back),
             palette: self.row_palette(&ctx),
             blocked,

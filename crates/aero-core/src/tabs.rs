@@ -31,7 +31,12 @@ pub struct TabStrip {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// Closed tabs that had a page, with where they were, newest last.
+    closed: Vec<(usize, Tab)>,
 }
+
+/// How many closed tabs can be brought back.
+const MAX_CLOSED: usize = 25;
 
 impl Default for TabStrip {
     fn default() -> Self {
@@ -42,7 +47,7 @@ impl Default for TabStrip {
 impl TabStrip {
     /// A strip with one empty "New Tab".
     pub fn new() -> Self {
-        let mut strip = Self { tabs: Vec::new(), active: 0, next_id: 1 };
+        let mut strip = Self { tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new() };
         strip.open_new_tab();
         strip
     }
@@ -114,7 +119,13 @@ impl TabStrip {
     /// or the left one when it was the last tab, like Chrome and Firefox.
     pub fn close(&mut self, id: TabId) -> CloseOutcome {
         let Some(i) = self.index_of(id) else { return CloseOutcome::NotFound };
-        self.tabs.remove(i);
+        let tab = self.tabs.remove(i);
+        if !tab.url.is_empty() {
+            self.closed.push((i, tab));
+            if self.closed.len() > MAX_CLOSED {
+                self.closed.remove(0);
+            }
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             return CloseOutcome::LastTabClosed;
@@ -123,6 +134,14 @@ impl TabStrip {
             self.active -= 1;
         }
         CloseOutcome::Closed
+    }
+
+    /// Brings back the last closed tab where it was, and activates it (Ctrl+Shift+T).
+    pub fn reopen(&mut self) -> Option<TabId> {
+        let (at, tab) = self.closed.pop()?;
+        let id = self.open(&tab.title, &tab.url);
+        self.move_tab(id, at);
+        Some(id)
     }
 
     pub fn close_active(&mut self) -> CloseOutcome {
@@ -183,6 +202,23 @@ mod tests {
         let b = s.open("B", "https://b.example");
         let c = s.open("C", "https://c.example");
         (s, first, b, c)
+    }
+
+    #[test]
+    fn reopens_closed_tabs_newest_first_where_they_were() {
+        let (mut s, a, b, c) = strip_abc();
+        s.close(b);
+        s.close(c);
+        s.close(a); // "A" has no page: nothing to bring back
+        let mut s2 = strip_abc().0;
+        assert_eq!(s2.reopen(), None);
+        assert_eq!(s.active(), None);
+        assert!(s.reopen().is_some());
+        assert_eq!(titles(&s), vec!["C"]);
+        s.reopen();
+        assert_eq!(titles(&s), vec!["C", "B"]);
+        assert_eq!(s.active().unwrap().url, "https://b.example");
+        assert_eq!(s.reopen(), None);
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub enum WebEvent {
     Popup(PopupId, String),
     /// The page's site icon as PNG bytes (empty: it has none).
     Icon(TabId, Vec<u8>),
+    /// Find in page: which match is selected (from 1; 0 = none), and how many there are.
+    Found(TabId, i32, i32),
     /// Signed in to Google, with this picture (`None`: signed out).
     Account(Option<String>),
     /// "Go back" on an Aero page in a tab that has nothing to go back to: close the tab.
@@ -53,6 +55,7 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
         (false, true, 0x27) => Key::ArrowRight,
         (false, false, 0x74) => Key::F5,
         (true, false, 0x09) => Key::Tab,
+        (true, false, 0x46) => Key::F,
         (true, false, 0x4C) => Key::L,
         (true, false, 0x52) => Key::R,
         (true, false, 0x54) => Key::T,
@@ -571,14 +574,17 @@ mod imp {
         /// The page failed to load: show Aero's page saying why, unless the user stopped it.
         fn failed(&mut self, tab: TabId, status: COREWEBVIEW2_WEB_ERROR_STATUS) {
             let url = self.shared.page.borrow().get(&tab).cloned().unwrap_or_default();
-            if url == "about:blank" || url.is_empty() {
+            // Aero's own error pages load as "data:" addresses.
+            if url == "about:blank" || url.is_empty() || url.starts_with("data:") {
                 return;
             }
             let problem = if self.shared.cert_stopped.borrow_mut().remove(&tab) {
                 Problem::Unsafe
             } else {
                 match status {
-                    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return, // stopped, or replaced by a new address
+                    // Stopped, or replaced by a new address: reported before the new page starts, so an
+                    // error page here would take the new page's place.
+                    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => return,
                     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
                     | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
                     | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
@@ -687,6 +693,44 @@ mod imp {
             }
         }
 
+        /// Finds `text` in the tab's page and marks every match; empty text stops finding.
+        /// Answers come as [`WebEvent::Found`].
+        pub fn find(&mut self, tab: TabId, text: &str) {
+            let (Some(v), Env::Ready(env)) = (self.views.get(&tab), &self.env) else { return };
+            let start = || -> windows::core::Result<()> {
+                unsafe {
+                    let find = v.webview.cast::<ICoreWebView2_28>()?.Find()?;
+                    find.Stop()?;
+                    if text.is_empty() {
+                        return Ok(());
+                    }
+                    let options = env.cast::<ICoreWebView2Environment15>()?.CreateFindOptions()?;
+                    options.SetFindTerm(&HSTRING::from(text))?;
+                    options.SetShouldHighlightAllMatches(true)?;
+                    options.SetSuppressDefaultFindDialog(true)?;
+                    let done = FindStartCompletedHandler::create(Box::new(|_| Ok(())));
+                    find.Start(&options, &done)
+                }
+            };
+            if let Err(e) = start() {
+                eprintln!("aero: find in page failed: {e}");
+            }
+        }
+
+        pub fn find_next(&mut self, tab: TabId, forward: bool) {
+            let find = self.views.get(&tab).and_then(|v| v.webview.cast::<ICoreWebView2_28>().ok()).and_then(|w| unsafe { w.Find() }.ok());
+            if let Some(find) = find {
+                let _ = unsafe { if forward { find.FindNext() } else { find.FindPrevious() } };
+            }
+        }
+
+        /// Gives the keyboard to the tab's page.
+        pub fn focus(&mut self, tab: TabId) {
+            if let Some(v) = self.views.get(&tab) {
+                let _ = unsafe { v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+            }
+        }
+
         pub fn reload(&mut self, tab: TabId) {
             let retry = self.views.get(&tab).and_then(|v| v.problem.as_ref().map(|p| p.0.clone()));
             match (retry, self.views.get(&tab)) {
@@ -789,6 +833,23 @@ mod imp {
             Ok(())
         }));
         webview.add_ContentLoading(&h, &mut token)?;
+
+        // Find in page (missing in older engines: then Ctrl+F finds nothing).
+        if let Ok(find) = webview.cast::<ICoreWebView2_28>().and_then(|w| w.Find()) {
+            let found = move |s: &Shared, find: Option<ICoreWebView2Find>| {
+                let (mut at, mut of) = (0i32, 0i32);
+                if let Some(f) = find {
+                    f.ActiveMatchIndex(&mut at)?;
+                    f.MatchCount(&mut of)?;
+                }
+                s.note(Note::App(WebEvent::Found(tab, at.max(0), of.max(0))));
+                Ok(())
+            };
+            let s = shared.clone();
+            find.add_MatchCountChanged(&FindMatchCountChangedEventHandler::create(Box::new(move |f, _| found(&s, f))), &mut token)?;
+            let s = shared.clone();
+            find.add_ActiveMatchIndexChanged(&FindActiveMatchIndexChangedEventHandler::create(Box::new(move |f, _| found(&s, f))), &mut token)?;
+        }
 
         // The site's icon for its tab: WebView2 says when it changes and hands it over as PNG.
         if let Ok(w15) = webview.cast::<ICoreWebView2_15>() {
@@ -1048,6 +1109,9 @@ mod imp_stub {
         pub fn back(&mut self, _tab: TabId) {}
         pub fn forward(&mut self, _tab: TabId) {}
         pub fn reload(&mut self, _tab: TabId) {}
+        pub fn find(&mut self, _tab: TabId, _text: &str) {}
+        pub fn find_next(&mut self, _tab: TabId, _forward: bool) {}
+        pub fn focus(&mut self, _tab: TabId) {}
         pub fn blocking_off(&self, _url: &str) -> bool {
             false
         }

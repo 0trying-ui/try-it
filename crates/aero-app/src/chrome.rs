@@ -28,6 +28,14 @@ pub enum Action {
     Back,
     Forward,
     Reload,
+    ReopenTab,
+    /// Ctrl+F: the find box takes the address pill's place.
+    Find,
+    /// The text in the find box changed.
+    FindText(String),
+    /// To the next match, or (false) the one before.
+    FindNext(bool),
+    FindClose,
     /// Turn the ad blocker off for this site, or back on.
     ToggleBlocking,
 }
@@ -44,6 +52,8 @@ pub struct ChromeState<'a> {
     pub growing: bool,
     /// Put the text cursor in the search bar / address pill this frame (Ctrl+L, new tab).
     pub focus_input: bool,
+    /// Finding in the page: the selected match (from 1) and how many there are.
+    pub find: Option<(i32, i32)>,
     /// The active tab's page has somewhere to go back to.
     pub can_go_back: bool,
     /// Colours for the row: the page's own colour with a page open, dark otherwise.
@@ -164,7 +174,10 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     if let (Some(r), Some(label)) = (g.blocked, &st.blocked) {
         blocked_label(ui, label, r, pal, out);
     }
-    address_pill(ui, g.pill, st, input, out);
+    match st.find {
+        Some(found) => find_box(ui, g.pill, st, found, input, out),
+        None => address_pill(ui, g.pill, st, input, out),
+    }
     let marks = vec![(Action::Minimize, g.marks[0], 1.0), (Action::ToggleMaximize, g.marks[1], 1.0), (Action::Close, g.marks[2], 1.0)];
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
@@ -327,14 +340,76 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
     // Cursor and selection in the row's own ink: white on dark rows, black on light ones.
     ui.visuals_mut().text_cursor.stroke.color = pal.text;
     ui.visuals_mut().selection.bg_fill = pal.text.gamma_multiply(0.25);
+    ui.visuals_mut().selection.stroke.color = pal.text;
     let resp = ui.put(r, edit);
+    // Select it all, so typing replaces the old address. egui drops a selection made before the
+    // box has the keyboard, so this waits until it does.
+    let select = Id::unique("address-select-all");
     if focus {
         resp.request_focus();
+        ui.data_mut(|d| d.insert_temp(select, true));
+    }
+    if ui.data(|d| d.get_temp(select)).unwrap_or(false) && ui.memory(|m| m.owns_ime_events(resp.id)) {
+        use egui::text::{CCursor, CCursorRange};
+        let mut edit = egui::text_edit::TextEditState::load(ui.ctx(), resp.id).unwrap_or_default();
+        edit.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(input.chars().count()))));
+        edit.store(ui.ctx(), resp.id);
+        ui.data_mut(|d| d.insert_temp(select, false));
+        ui.ctx().request_repaint();
     }
     if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         out.push(Action::Go(input.clone()));
     }
     resp.has_focus()
+}
+
+/// Find in page, in the address pill's place: the text, "3/12", and × to close. Enter goes to
+/// the next match, Shift+Enter to the one before, Esc closes.
+fn find_box(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, (at, of): (i32, i32), input: &mut String, out: &mut Vec<Action>) {
+    let pal = &st.palette;
+    ui.data_mut(|d| d.insert_temp(Id::unique("address-editing"), false));
+    ui.painter().rect_filled(r, 10, pal.pill);
+
+    let close = Rect::from_center_size(Pos2::new(r.right() - 17.0, r.center().y), Vec2::splat(24.0));
+    let x = ui.interact(close, Id::unique("find-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let (c, ink) = (close.center(), Stroke::new(1.2, if x.hovered() { pal.text } else { pal.dim }));
+    ui.painter().line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], ink);
+    ui.painter().line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], ink);
+
+    let mut text_right = close.left() - 4.0;
+    if !input.is_empty() {
+        let count = ui.painter().text(Pos2::new(text_right, r.center().y), Align2::RIGHT_CENTER, format!("{at}/{of}"), t::regular(12.0), pal.dim);
+        text_right = count.left() - 8.0;
+    }
+    ui.visuals_mut().text_cursor.stroke.color = pal.text;
+    ui.visuals_mut().selection.bg_fill = pal.text.gamma_multiply(0.25);
+    ui.visuals_mut().selection.stroke.color = pal.text;
+    let text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), Pos2::new(text_right, r.bottom()));
+    let edit = TextEdit::singleline(input)
+        .id(Id::unique("find-input"))
+        .frame(egui::Frame::NONE)
+        .font(t::regular(13.5))
+        .text_color(pal.text)
+        .hint_text(egui::RichText::new("Find in page").color(pal.dim))
+        .align(Align2::LEFT_CENTER)
+        .desired_width(text_r.width());
+    let resp = ui.put(text_r, edit);
+    if resp.changed() {
+        out.push(Action::FindText(input.clone()));
+    }
+    let (enter, shift, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
+    if resp.lost_focus() && enter {
+        out.push(Action::FindNext(!shift));
+        resp.request_focus();
+    } else if x.clicked() || esc {
+        out.push(Action::FindClose);
+    }
+    if st.focus_input {
+        resp.request_focus();
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r, 10, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
+    }
 }
 
 /// The address of the open page: lock, host bright, the rest dim. Click it to type.
@@ -620,6 +695,13 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         }
         if i.consume_key(Modifiers::COMMAND, Key::L) {
             out.push(Action::FocusAddress);
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::F) {
+            out.push(Action::Find);
+        }
+        // Before Ctrl+T, which would match with Shift held too.
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
+            out.push(Action::ReopenTab);
         }
         if i.consume_key(Modifiers::COMMAND, Key::T) {
             out.push(Action::NewTab);
