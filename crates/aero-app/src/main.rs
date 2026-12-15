@@ -18,7 +18,7 @@ use aero_core::session;
 use aero_core::settings::{Settings, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
-use chrome::{Action, Banner, ChromeState, ExtensionClick, Pick, Ring, Setting, Store};
+use chrome::{Action, Banner, ChromeState, ExtensionClick, PasswordClick, Pick, Ring, SaveAnswer, Setting, Store};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -47,6 +47,8 @@ struct Aero {
     sites: Sites,
     /// This round's downloads, kept until the ring is clicked after they end.
     downloads: Vec<Download>,
+    /// When Windows Hello last said it's you; asked again after a while.
+    unlocked: Option<Instant>,
     settings: Settings,
     extensions: Vec<Extension>,
     /// The extension being downloaded, its name, and where the result arrives.
@@ -86,8 +88,16 @@ struct Win {
     settings_open: Option<Instant>,
     /// The settings have had the keyboard since they were opened.
     settings_used: bool,
-    /// What's open is the list of extensions, not the settings.
-    show_extensions: bool,
+    /// What's open: the settings, or something else in their place.
+    panel: Panel,
+    /// The one last closed by pressing somewhere else, and when.
+    left_panel: Option<(Panel, Instant)>,
+    /// The password list, with the passwords, only while it's open.
+    passwords: chrome::Passwords,
+    /// Windows Hello is asking; its answer arrives here.
+    asking: Option<mpsc::Receiver<bool>>,
+    /// A login just used, offered for saving: the tab, whether it replaces a password, and since when.
+    save_offer: Option<(TabId, Login, bool, Instant)>,
     /// "Choose picture…" was clicked; done next frame, like `import`.
     choose_banner: bool,
     /// The window is being dragged; the page gets the keyboard back afterwards.
@@ -122,7 +132,11 @@ impl Win {
             import: false,
             settings_open: None,
             settings_used: false,
-            show_extensions: false,
+            panel: Panel::Settings,
+            left_panel: None,
+            passwords: Default::default(),
+            asking: None,
+            save_offer: None,
             choose_banner: false,
             dragging: false,
             torn_from: None,
@@ -133,6 +147,14 @@ impl Win {
             page_window: None,
         }
     }
+}
+
+/// What can hang from the top right.
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Settings,
+    Extensions,
+    Passwords,
 }
 
 /// Changes to which windows there are, made once every window has had its turn.
@@ -247,6 +269,7 @@ impl Aero {
             icon: std::sync::Arc::new(icon()),
             sites: if demo { Sites::default() } else { Sites::from_text(&std::fs::read_to_string(sites_file()).unwrap_or_default()) },
             downloads: Vec::new(),
+            unlocked: None,
             web,
             settings,
             extensions: extensions.unwrap_or_default(),
@@ -290,15 +313,25 @@ impl Aero {
                 platform::carry(self.win.hwnd, self.win.hwnd);
                 self.win.by_tab = true;
             }
-            Action::Settings | Action::Extensions => {
-                let other = self.win.show_extensions != (action == Action::Extensions);
-                let was_open = self.win.settings_open.is_some();
+            Action::Settings | Action::Extensions | Action::Passwords => {
+                let panel = match action {
+                    Action::Extensions => Panel::Extensions,
+                    Action::Passwords => Panel::Passwords,
+                    _ => Panel::Settings,
+                };
+                // Pressing its own button already closed it, as a press anywhere else does: leave it closed.
+                let just_closed = self.win.left_panel.take().is_some_and(|(p, at)| p == panel && at.elapsed() < Duration::from_millis(600));
+                let was_open = self.win.settings_open.is_some() && self.win.panel == panel;
                 self.close_settings();
-                if !was_open || other {
-                    self.win.show_extensions = action == Action::Extensions;
-                    self.win.settings_open = Some(Instant::now());
-                    self.win.settings_used = false;
+                if was_open || just_closed {
+                    return;
                 }
+                if panel == Panel::Passwords {
+                    return self.ask_for_passwords(ctx);
+                }
+                self.win.panel = panel;
+                self.win.settings_open = Some(Instant::now());
+                self.win.settings_used = false;
             }
             Action::Downloads => {
                 if let Some(bad) = self.downloads.iter().find(|d| d.done == Some(false)) {
@@ -451,6 +484,7 @@ impl Aero {
 
     fn close_settings(&mut self) {
         if self.win.settings_open.take().is_some() {
+            self.win.passwords = Default::default(); // not kept around unlocked
             self.save_settings();
         }
     }
@@ -477,10 +511,19 @@ impl Aero {
         if since.elapsed() < Duration::from_millis(600) {
             ctx.request_repaint(); // its window isn't ready for the first frames
         }
-        if self.win.show_extensions {
+        if self.win.panel == Panel::Passwords {
+            let (click, focused) = chrome::passwords_panel(ctx, toolbar, work_area, &mut self.win.passwords);
+            let closes = self.panel_left(since, focused);
+            return match click {
+                Some(click) => self.on_password(ctx, click),
+                None if closes => self.close_settings(),
+                None => {}
+            };
+        }
+        if self.win.panel == Panel::Extensions {
             let store = self.store();
             let (click, focused) = chrome::extensions_panel(ctx, toolbar, work_area, &self.extensions, &store);
-            let closes = self.panel_left(ctx, since, focused);
+            let closes = self.panel_left(since, focused);
             return match click {
                 Some(click) => self.on_extension(ctx, click),
                 None if closes => self.close_settings(),
@@ -495,7 +538,7 @@ impl Aero {
         if self.settings.block_ads != before.block_ads {
             self.web.set_blocking(self.settings.block_ads);
         }
-        let closes = self.panel_left(ctx, since, focused);
+        let closes = self.panel_left(since, focused);
         match click {
             Some(Setting::Choose) => {
                 self.win.choose_banner = true;
@@ -509,11 +552,6 @@ impl Aero {
                     ctx.request_repaint();
                 }
             },
-            Some(Setting::Import) => {
-                self.win.import = true;
-                self.close_settings();
-                ctx.request_repaint();
-            }
             Some(Setting::Close) => {
                 self.close_settings();
                 platform::to_front(self.win.hwnd);
@@ -523,12 +561,145 @@ impl Aero {
         }
     }
 
-    /// Whether you went on to the page or another program, so the open panel should close.
-    fn panel_left(&mut self, ctx: &egui::Context, since: Instant, focused: bool) -> bool {
+    /// Whether you pressed anywhere outside the open panel, so it should close. Pressing elsewhere
+    /// takes the keyboard from it.
+    fn panel_left(&mut self, since: Instant, focused: bool) -> bool {
         self.win.settings_used |= focused;
-        // Clicked on the page: it has the keyboard now, and the mouse isn't over Aero's row.
-        let on_page = self.win.layout_page && self.win.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
-        since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.win.hwnd))
+        let left = !focused && since.elapsed() > Duration::from_millis(500) && (self.win.settings_used || !platform::is_foreground(self.win.hwnd));
+        if left {
+            self.win.left_panel = Some((self.win.panel, Instant::now()));
+        }
+        left
+    }
+
+    /// Opens the saved passwords, after Windows Hello if that was a while ago.
+    fn ask_for_passwords(&mut self, ctx: &egui::Context) {
+        if self.unlocked.is_some_and(|t| t.elapsed() < Duration::from_secs(5 * 60)) {
+            return self.open_passwords(ctx);
+        }
+        if self.win.asking.is_some() {
+            return;
+        }
+        let (send, got) = mpsc::channel();
+        self.win.asking = Some(got);
+        let (hwnd, ctx) = (self.win.hwnd, ctx.clone());
+        std::thread::spawn(move || {
+            let _ = send.send(platform::is_it_you(hwnd, "Aero wants to show your saved passwords"));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_passwords(&mut self, ctx: &egui::Context) {
+        let Ok(all) = load_logins() else {
+            return platform::message("Passwords", "Aero couldn't open your saved passwords. They only open in the Windows account that saved them.");
+        };
+        self.win.passwords = chrome::Passwords { all, ..Default::default() };
+        self.win.panel = Panel::Passwords;
+        self.win.settings_open = Some(Instant::now());
+        self.win.settings_used = false;
+        platform::to_front(self.win.hwnd);
+        ctx.request_repaint();
+    }
+
+    fn on_password(&mut self, ctx: &egui::Context, click: PasswordClick) {
+        ctx.request_repaint();
+        let hwnd = self.win.hwnd;
+        let p = &mut self.win.passwords;
+        match click {
+            PasswordClick::Import => {
+                self.win.import = true;
+                self.close_settings();
+            }
+            PasswordClick::CopyName(i) => {
+                ctx.copy_text(p.all[i].user.clone());
+                p.note = "Name copied.".into();
+            }
+            PasswordClick::CopyPassword(i) => {
+                let copied = platform::copy_secret(hwnd, &p.all[i].password);
+                p.note = if copied { "Password copied. It's wiped from the clipboard after 30 seconds." } else { "Couldn't copy it. Please try again." }.into();
+            }
+            PasswordClick::Delete(i) => {
+                let gone = p.all[i].clone();
+                if change_logins(|all| all.retain(|l| *l != gone)) {
+                    p.all.remove(i);
+                    (p.open, p.shown, p.deleting, p.note) = (None, false, false, "Deleted.".into());
+                } else {
+                    p.note = NOT_SAVED.into();
+                }
+            }
+            PasswordClick::Save => {
+                let Some(form) = p.form.clone() else { return };
+                let site = form.origin.trim();
+                let site = if site.contains("://") { site.to_owned() } else { format!("https://{site}") };
+                let origin = logins::safe_origin(&site).filter(|o| !o.contains(char::is_whitespace) && (o.contains('.') || o.contains("localhost")));
+                let Some(origin) = origin else {
+                    p.note = "Type the site's address, like example.com. Aero only fills in passwords on safe (https) sites.".into();
+                    return;
+                };
+                if form.password.is_empty() {
+                    p.note = "Type a password.".into();
+                    return;
+                }
+                let new = Login { origin, user: form.user.trim().to_owned(), password: form.password };
+                let old = p.open.and_then(|i| p.all.get(i).cloned());
+                let mut now = Vec::new();
+                let saved = change_logins(|all| {
+                    all.retain(|l| Some(l) != old.as_ref());
+                    logins::put(all, new);
+                    now = all.clone();
+                });
+                if saved {
+                    *p = chrome::Passwords { all: now, note: "Saved.".into(), ..Default::default() };
+                } else {
+                    p.note = NOT_SAVED.into();
+                }
+            }
+            PasswordClick::Close => {
+                self.close_settings();
+                platform::to_front(hwnd);
+            }
+        }
+    }
+
+    /// "Save this password?", under the right end of the row, until answered or a minute has passed.
+    fn show_save_offer(&mut self, ctx: &egui::Context) {
+        let Some((tab, login, update, since)) = &self.win.save_offer else { return };
+        if since.elapsed() > Duration::from_secs(60) || !self.win.tabs.has(*tab) {
+            self.win.save_offer = None;
+            return;
+        }
+        let here = self.win.layout_page && self.win.grow.is_none() && self.win.tabs.is_active(*tab) && self.win.settings_open.is_none();
+        let Some(window) = ctx.input(|i| i.viewport().outer_rect).filter(|_| here) else { return };
+        let fresh = since.elapsed() < Duration::from_millis(600);
+        // Looks for a press outside it, which the page doesn't tell Aero about.
+        ctx.request_repaint_after(Duration::from_millis(if fresh { 0 } else { 80 }));
+        let toolbar = Rect::from_min_max(window.min, Pos2::new(window.right() - 8.0, window.top() + theme::ROW_H));
+        let area = platform::work_area(self.win.hwnd, ctx.pixels_per_point());
+        let (answer, over) = chrome::save_panel(ctx, toolbar, area, login, *update, !fresh);
+        // Not in the first moments, when you may still be clicking on the page you logged in to.
+        let left = platform::mouse_pressed() && !over && since.elapsed() > Duration::from_millis(1500);
+        let Some(answer) = answer.or(left.then_some(SaveAnswer::NotNow)) else { return };
+        if left {
+            self.win.save_offer = None;
+            return ctx.request_repaint(); // whatever was pressed keeps the keyboard
+        }
+        let Some((_, login, ..)) = self.win.save_offer.take() else { return };
+        ctx.request_repaint();
+        platform::to_front(self.win.hwnd);
+        match answer {
+            SaveAnswer::Save => {
+                if !change_logins(|all| logins::put(all, login)) {
+                    platform::message("Passwords", NOT_SAVED);
+                }
+            }
+            SaveAnswer::Never => {
+                let list = std::fs::read_to_string(never_file()).unwrap_or_default() + &login.origin + "\n";
+                if blocker::write_atomic(&never_file(), list.as_bytes()).is_err() {
+                    platform::message("Passwords", "Aero couldn't remember that, so it will ask again.");
+                }
+            }
+            SaveAnswer::NotNow => {}
+        }
     }
 
     /// The extension on the open store page, if you don't have it.
@@ -626,7 +797,7 @@ impl Aero {
         self.banner = Some(texture);
         self.win.settings_open = Some(Instant::now()); // back to adjust it
         self.win.settings_used = false;
-        self.win.show_extensions = false;
+        self.win.panel = Panel::Settings;
     }
 
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
@@ -703,12 +874,35 @@ impl Aero {
             WebEvent::LoginClose(tab) => {
                 self.win.offer.take_if(|o| o.tab == tab);
             }
+            WebEvent::AddExtension(tab) => {
+                if self.adding.is_none() && self.win.tabs.is_active(tab) {
+                    if matches!(self.store(), Store::None) {
+                        platform::info("Extensions", "You already have this extension. The puzzle piece at the top shows all of them.");
+                    } else {
+                        self.on_extension(ctx, ExtensionClick::Add);
+                        // The list says "Adding…" meanwhile.
+                        self.win.panel = Panel::Extensions;
+                        self.win.settings_open = Some(Instant::now());
+                        self.win.settings_used = false;
+                    }
+                }
+            }
             WebEvent::ExtensionFailed(id) => {
                 if let Some(i) = self.extensions.iter().position(|e| e.id == id) {
                     let e = self.extensions.remove(i);
                     self.save_extensions();
                     let _ = std::fs::remove_dir_all(extensions::folder(&id));
                     platform::message(&format!("Add {}", e.name), "Aero's engine can't run this extension, so it wasn't added.");
+                }
+            }
+            WebEvent::LoginUsed(tab, login) => {
+                let never = || std::fs::read_to_string(never_file()).unwrap_or_default().lines().any(|l| l == login.origin);
+                if !self.settings.save_logins || !self.remember || never() {
+                    return;
+                }
+                if let Some(update) = load_logins().ok().and_then(|all| logins::worth_saving(&all, &login)) {
+                    self.win.save_offer = Some((tab, login, update, Instant::now()));
+                    ctx.request_repaint();
                 }
             }
             WebEvent::DownloadsLost => {
@@ -1105,6 +1299,24 @@ fn load_logins() -> Result<Vec<Login>, ()> {
     logins::from_csv(&text).ok_or(())
 }
 
+const NOT_SAVED: &str = "Aero couldn't change the saved passwords. Nothing was changed.";
+
+fn save_logins(all: &[Login]) -> bool {
+    platform::lock(logins::to_csv(all).as_bytes()).is_some_and(|b| blocker::write_atomic(&logins_file(), &b).is_ok())
+}
+
+/// Changes the saved logins, unless they can't be read: then they're left alone.
+fn change_logins(change: impl FnOnce(&mut Vec<Login>)) -> bool {
+    let Ok(mut all) = load_logins() else { return false };
+    change(&mut all);
+    save_logins(&all)
+}
+
+/// Sites Aero doesn't offer to save passwords for, one per line.
+fn never_file() -> std::path::PathBuf {
+    web::data_dir().join("never-save.txt")
+}
+
 /// Copies the passwords from a file exported by Firefox into Aero, locked to this Windows account.
 fn import_logins(hwnd: isize) {
     const TITLE: &str = "Import passwords from Firefox";
@@ -1125,8 +1337,7 @@ fn import_logins(hwnd: isize) {
     };
     let count = new.len();
     logins::merge(&mut all, new);
-    let saved = platform::lock(logins::to_csv(&all).as_bytes()).is_some_and(|b| blocker::write_atomic(&logins_file(), &b).is_ok());
-    if !saved {
+    if !save_logins(&all) {
         return platform::message(TITLE, "Aero couldn't save the passwords. Nothing was changed.");
     }
     let delete = platform::ask(
@@ -1300,6 +1511,13 @@ impl Aero {
                 self.web.focus(tab.id);
             }
         }
+        if let Some(answer) = self.win.asking.as_ref().and_then(|a| a.try_recv().ok()) {
+            self.win.asking = None;
+            if answer {
+                self.unlocked = Some(Instant::now());
+                self.open_passwords(&ctx);
+            }
+        }
         if std::mem::take(&mut self.win.choose_banner) {
             self.pick_banner(&ctx);
         }
@@ -1378,6 +1596,7 @@ impl Aero {
             self.close_settings(); // the place they hang from is moving
         }
         self.show_settings(&ctx);
+        self.show_save_offer(&ctx);
     }
 }
 

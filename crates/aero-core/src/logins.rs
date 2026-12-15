@@ -28,6 +28,26 @@ pub fn for_origin<'a>(logins: &'a [Login], origin: &str) -> Vec<&'a Login> {
     logins.iter().filter(|l| bare(&l.origin) == want).collect()
 }
 
+/// What to ask after a login was used: whether to save it (`Some(false)`), to replace the password
+/// saved for that name (`Some(true)`), or nothing, as it's known.
+pub fn worth_saving(logins: &[Login], used: &Login) -> Option<bool> {
+    let saved = for_origin(logins, &used.origin);
+    // Some sites show the password box on a page of its own, where the name can't be told.
+    if saved.iter().any(|l| l.password == used.password && (l.user == used.user || used.user.is_empty())) {
+        return None;
+    }
+    Some(saved.iter().any(|l| l.user == used.user))
+}
+
+/// Saves a login, in place of the one for the same site (with or without www) and name.
+pub fn put(logins: &mut Vec<Login>, new: Login) {
+    let old = for_origin(logins, &new.origin).into_iter().find(|l| l.user == new.user).cloned();
+    match old.and_then(|o| logins.iter_mut().find(|l| **l == o)) {
+        Some(l) => l.password = new.password,
+        None => logins.push(new),
+    }
+}
+
 /// Adds `new` logins; one for the same site and name replaces the old one.
 pub fn merge(logins: &mut Vec<Login>, new: Vec<Login>) {
     let mut at: HashMap<(String, String), usize> = logins.iter().enumerate().map(|(i, l)| ((l.origin.clone(), l.user.clone()), i)).collect();
@@ -126,6 +146,20 @@ mod tests {
         ] {
             assert_eq!(n(bad), 0, "{bad}");
         }
+    }
+
+    #[test]
+    fn offers_only_what_is_new() {
+        let mut all = from_csv(FIREFOX).unwrap();
+        let used = |user: &str, password: &str| Login { origin: "https://www.shop.example.com".into(), user: user.into(), password: password.into() };
+        assert_eq!(worth_saving(&all, &used("sam@example.com", "a,\"b\"\nc")), None);
+        assert_eq!(worth_saving(&all, &used("", "a,\"b\"\nc")), None);
+        assert_eq!(worth_saving(&all, &used("sam@example.com", "new")), Some(true));
+        assert_eq!(worth_saving(&all, &used("kim", "new")), Some(false));
+        put(&mut all, used("sam@example.com", "new"));
+        assert_eq!((all.len(), all[0].password.as_str()), (1, "new")); // replaced, though saved without www
+        put(&mut all, used("kim", "k"));
+        assert_eq!((all.len(), all[0].password.as_str()), (2, "new"));
     }
 
     #[test]

@@ -177,6 +177,19 @@ pub fn mouse_held() -> bool {
     false
 }
 
+/// Whether a mouse button went down since this was last asked, in whatever window.
+#[cfg(windows)]
+pub fn mouse_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    let pressed = |key: u16| unsafe { GetAsyncKeyState(key as i32) } != 0; // lowest bit: since last asked
+    pressed(VK_LBUTTON) | pressed(VK_RBUTTON)
+}
+
+#[cfg(not(windows))]
+pub fn mouse_pressed() -> bool {
+    false
+}
+
 /// Where the mouse is on the screen, in physical pixels.
 #[cfg(windows)]
 pub fn mouse() -> (i32, i32) {
@@ -515,6 +528,79 @@ pub fn unzip(zip: &std::path::Path, to: &std::path::Path) -> bool {
 
 #[cfg(not(windows))]
 pub fn unzip(_zip: &std::path::Path, _to: &std::path::Path) -> bool {
+    false
+}
+
+/// Asks with Windows Hello (PIN, face, fingerprint) that it's you; `true` too when this PC has none
+/// set up. Waits for the answer, so not on the window's thread.
+#[cfg(windows)]
+pub fn is_it_you(hwnd: isize, why: &str) -> bool {
+    use windows::core::{factory, Interface, Result, HSTRING};
+    use windows::Security::Credentials::UI::{UserConsentVerificationResult as Answer, UserConsentVerifier, UserConsentVerifierAvailability as Hello};
+    use windows::Win32::{Foundation::HWND, System::WinRT::IUserConsentVerifierInterop};
+    let Ok(hello) = UserConsentVerifier::CheckAvailabilityAsync().and_then(|a| a.join()) else { return false };
+    if matches!(hello, Hello::DeviceNotPresent | Hello::NotConfiguredForUser | Hello::DisabledByPolicy) {
+        return true;
+    }
+    // Same answer type as the plain call, which has no window to belong to.
+    fn ask<T: Interface>(_like: fn(&HSTRING) -> Result<T>, hwnd: isize, why: &str) -> Result<T> {
+        let asker = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+        unsafe { asker.RequestVerificationForWindowAsync(HWND(hwnd as _), &HSTRING::from(why)) }
+    }
+    ask(UserConsentVerifier::RequestVerificationAsync, hwnd, why).and_then(|a| a.join()).is_ok_and(|a| a == Answer::Verified)
+}
+
+#[cfg(not(windows))]
+pub fn is_it_you(_hwnd: isize, _why: &str) -> bool {
+    false
+}
+
+/// Copies a password: kept out of Windows' clipboard history and its sync to other devices, and
+/// wiped after 30 seconds unless something else was copied since.
+#[cfg(windows)]
+pub fn copy_secret(hwnd: isize, secret: &str) -> bool {
+    use windows_sys::core::w;
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe fn put(format: u32, bytes: &[u8]) -> bool {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            let at = GlobalLock(memory);
+            if at.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast(), bytes.len());
+            GlobalUnlock(memory);
+            !SetClipboardData(format, memory).is_null()
+        }
+    }
+    let text: Vec<u8> = secret.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+    unsafe {
+        if OpenClipboard(hwnd as _) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        // Marked private first, so it's never there without the marks.
+        for private in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+            put(RegisterClipboardFormatW(private), &0u32.to_le_bytes());
+        }
+        let done = put(CF_UNICODETEXT, &text);
+        CloseClipboard();
+        let mine = GetClipboardSequenceNumber();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if GetClipboardSequenceNumber() == mine && OpenClipboard(std::ptr::null_mut()) != 0 {
+                EmptyClipboard();
+                CloseClipboard();
+            }
+        });
+        done
+    }
+}
+
+#[cfg(not(windows))]
+pub fn copy_secret(_hwnd: isize, _secret: &str) -> bool {
     false
 }
 

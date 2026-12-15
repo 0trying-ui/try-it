@@ -39,7 +39,7 @@ pub const RADIUS: u8 = 16;
 pub const ROW_H: f32 = 40.0; // the one row above an open page (thin, like Helium's compact layout)
 pub const PILL_W: f32 = 300.0;
 /// The page window can't be made smaller than this: everything in the row still fits.
-pub const PAGE_MIN: [f32; 2] = [640.0, 320.0];
+pub const PAGE_MIN: [f32; 2] = [680.0, 320.0];
 pub const EDGE: f32 = 7.0; // how far in from the page window's edge the mouse can grab it to resize
 /// With a page open the window grows to this share of the screen, centred.
 pub const PAGE_SCREEN_SHARE: f32 = 0.8;

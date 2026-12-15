@@ -32,8 +32,12 @@ pub enum WebEvent {
     LoginAsk(TabId, LoginBox),
     /// The user went on without picking a name.
     LoginClose(TabId),
+    /// You logged in with this on the tab's page.
+    LoginUsed(TabId, aero_core::logins::Login),
     /// The engine died, and the running downloads with it.
     DownloadsLost,
+    /// The button on an extension's store page was pressed.
+    AddExtension(TabId),
     /// The engine can't run the extension with this id.
     ExtensionFailed(String),
     /// Signed in to Google, with this picture (`None`: signed out).
@@ -53,7 +57,7 @@ impl WebEvent {
         use WebEvent::*;
         match self {
             Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) => Some(*t),
-            History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) => Some(*tab),
+            History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) | AddExtension(tab) | LoginUsed(tab, _) => Some(*tab),
             Popup(..) | Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
         }
     }
@@ -257,6 +261,20 @@ mod imp {
     addEventListener('load', () => [0, 1500, 5000].forEach(ms => setTimeout(sendAccount, ms)));
   }
 
+  // The Chrome Web Store's own "Add to Chrome" button asks the browser to install, which this engine
+  // starts and then breaks off. Aero does it instead, and tells the store it was called off.
+  if (location.origin === 'https://chromewebstore.google.com') {
+    const take = (...args) => {
+      post('store:add');
+      const done = args.find(a => typeof a === 'function');
+      return done ? void done('user_cancelled') : Promise.resolve('user_cancelled');
+    };
+    const store = window.chrome && chrome.webstorePrivate;
+    for (const name of ['beginInstallWithManifest3', 'install', 'completeInstall']) {
+      if (store && store[name]) Object.defineProperty(store, name, { value: take });
+    }
+  }
+
   // Saved logins: says where a clicked login box is, so Aero can list your names under it. The list
   // is Aero's own window: the page can't see it, hide it or press it. Only the picked login comes back.
   if (location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
@@ -282,6 +300,27 @@ mod imp {
     addEventListener('pointerdown', close, true);
     addEventListener('scroll', close, true);
     addEventListener('resize', close);
+
+    // Logging in: Enter or a button, with a password typed. Aero then offers to save it.
+    let used = '';
+    const sendUsed = e => {
+      if (!e.isTrusted) return;
+      const all = [...document.querySelectorAll('input')];
+      const pass = all.filter(i => i.type === 'password' && i.value && visible(i)).pop(); // of a new one and its repeat, the last
+      if (!pass) return;
+      const near = pass.form ? all.filter(i => i.form === pass.form) : all;
+      const names = near.slice(0, near.indexOf(pass)).filter(i => i.value && (isText(i) || /user|email/.test(i.autocomplete)));
+      const name = names.filter(isName).pop() || names.pop();
+      const now = JSON.stringify([name ? name.value.trim() : '', pass.value]);
+      if (now !== used) { used = now; post('used:' + now); }
+    };
+    addEventListener('submit', sendUsed, true);
+    addEventListener('keydown', e => { if (e.key === 'Enter' && e.composedPath()[0] instanceof HTMLInputElement) sendUsed(e); }, true);
+    addEventListener('click', e => {
+      const b = e.composedPath().find(n => n instanceof Element && n.matches('button, input[type=submit], [role=button]'));
+      // A button right beside a box is for that box, like the eye that shows the password.
+      if (b && ![...b.parentElement.children].some(n => n instanceof HTMLInputElement && n !== b && n.type === 'password')) sendUsed(e);
+    }, true);
 
     const put = (el, v) => {
       setValue.call(el, v);
@@ -845,6 +884,8 @@ mod imp {
                 }
             } else if let Some(rest) = msg.strip_prefix("cosmetic:") {
                 self.hide_elements(tab, rest);
+            } else if msg == "store:add" {
+                out.push(WebEvent::AddExtension(tab));
             } else if let Some(pic) = msg.strip_prefix("account:") {
                 // Only Google's pages get this far (checked where messages arrive).
                 if pic.is_empty() {
@@ -1118,7 +1159,8 @@ mod imp {
         }
         // Offer to save passwords and fill in forms, like any browser.
         if let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile6>()) {
-            let _ = profile.SetIsPasswordAutosaveEnabled(true);
+            // Aero saves passwords itself. What the engine saved before still fills in.
+            let _ = profile.SetIsPasswordAutosaveEnabled(false);
             let _ = profile.SetIsGeneralAutofillEnabled(true);
         }
         let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
@@ -1297,7 +1339,13 @@ mod imp {
                     let src = take_pwstr(src);
                     let host = display_parts(&src).0;
                     let google = src.starts_with("https://") && (host == "google.com" || host.ends_with(".google.com"));
-                    if let Some(ask) = msg.strip_prefix("login:") {
+                    if let Some(used) = msg.strip_prefix("used:") {
+                        let used = serde_json::from_str::<[String; 2]>(used).ok().filter(|u| u.iter().all(|t| t.len() <= 1000 && !t.contains(char::is_control)));
+                        let bad_cert = src.starts_with("https://") && !secure(&s, &src);
+                        if let (Some([user, password]), Some(origin), false) = (used, safe_origin(&src), bad_cert) {
+                            s.note(Note::App(WebEvent::LoginUsed(tab, aero_core::logins::Login { origin, user, password })));
+                        }
+                    } else if let Some(ask) = msg.strip_prefix("login:") {
                         // "password box, keyboard, left, bottom, width", or "close".
                         let n: Vec<f32> = ask.split(',').filter_map(|v| v.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
                         // No passwords for a site whose certificate is bad, even if you went on to it.
@@ -1309,6 +1357,8 @@ mod imp {
                             }
                             _ => s.note(Note::App(WebEvent::LoginClose(tab))),
                         }
+                    } else if msg == "store:add" && !(src.starts_with("https://chromewebstore.google.com/") && secure(&s, &src)) {
+                        // Only the store itself may ask for that.
                     } else if google || !msg.starts_with("account:") {
                         s.note(Note::Message(tab, msg));
                     }

@@ -6,6 +6,7 @@
 use crate::theme::{self as t, rgb};
 use aero_core::address::{display_parts, keep_end};
 use aero_core::extensions::Extension;
+use aero_core::logins::Login;
 use aero_core::settings::{Settings, MAX_DIM, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{TabId, TabStrip};
@@ -34,6 +35,8 @@ pub enum Action {
     Settings,
     /// Open the list of extensions, or close it.
     Extensions,
+    /// Open the saved passwords, or close them.
+    Passwords,
     StartDrag,
     ActivateTab(TabId),
     /// The tab was dragged out of the row: it gets a window of its own.
@@ -166,6 +169,7 @@ struct BlockGeo {
     marks: [Pos2; 2],
     settings: Pos2,
     extensions: Pos2,
+    passwords: Pos2,
     text: Rect,
     tabs: Rect,
 }
@@ -178,9 +182,10 @@ fn block_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> BlockGeo {
     let marks: [Pos2; 2] = mark_centres(bar, 20.0);
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(extensions.x - 20.0, bar.bottom()));
+    let passwords = extensions - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
+    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(passwords.x - 20.0, bar.bottom()));
     let tabs = Rect::from_min_max(strip.min + Vec2::new(8.0, 6.0), strip.max - Vec2::new(8.0, 8.0));
-    BlockGeo { bar, strip, login, marks, settings, extensions, text, tabs }
+    BlockGeo { bar, strip, login, marks, settings, extensions, passwords, text, tabs }
 }
 
 /// How wide the address pill is in `room`, the space between the log in button and the window
@@ -193,13 +198,14 @@ fn fit_row(room: f32, label: Option<f32>) -> (f32, Option<f32>) {
     (left(label.unwrap_or(0.0)).clamp(90.0, t::PILL_W), label)
 }
 
-/// Where the page row's parts go in `area`: log in · tabs · ‹ ⟳ · address · download · N blocked · extensions · settings · − □ ×.
+/// Where the page row's parts go in `area`: log in · tabs · ‹ ⟳ · address · download · N blocked · passwords · extensions · settings · − □ ×.
 struct RowGeo {
     row: Rect,
     login: Rect,
     marks: [Pos2; 3],
     settings: Pos2,
     extensions: Pos2,
+    passwords: Pos2,
     blocked: Option<Rect>,
     ring: Option<Rect>,
     pill: Rect,
@@ -215,7 +221,8 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     let marks: [Pos2; 3] = mark_centres(row, 18.0);
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let buttons_left = extensions.x - 7.0;
+    let passwords = extensions - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
+    let buttons_left = passwords.x - 8.0;
     let ring_w = if st.download.is_some() { 34.0 } else { 0.0 };
     let room = buttons_left - 22.0 - ring_w - (login.right() + 8.0);
     let label_w = st.blocked.as_ref().map(|label| ui.painter().layout_no_wrap(label.clone(), t::regular(12.0), st.palette.dim).size().x + 16.0);
@@ -231,7 +238,7 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     // However many tabs there are, some empty row stays to drag the window by (not in a tiny window).
     let spare = (back.left() - tabs_left - 2.0 * t::MIN_TAB_W - 44.0).clamp(0.0, 48.0);
     let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0 - spare).max(tabs_left), cy + 14.0));
-    RowGeo { row, login, marks, settings, extensions, blocked, ring, pill, back, reload, tabs }
+    RowGeo { row, login, marks, settings, extensions, passwords, blocked, ring, pill, back, reload, tabs }
 }
 
 fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
@@ -254,6 +261,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, st.search, out) {
         ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
+    passwords_button(ui, g.passwords, pal, out);
     extensions_button(ui, g.extensions, pal, out);
     settings_button(ui, g.settings, pal, out);
     window_buttons(ui, vec![(Action::Minimize, g.marks[0], 1.0), (Action::Close, g.marks[1], 1.0)], st, out);
@@ -290,6 +298,7 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
     reload_button(ui, g.reload, pal, out);
+    passwords_button(ui, g.passwords, pal, out);
     extensions_button(ui, g.extensions, pal, out);
     settings_button(ui, g.settings, pal, out);
     tabs_row(ui, g.tabs, g.row, st, out);
@@ -344,6 +353,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ];
     window_buttons(ui, marks, st, out);
 
+    passwords_button(ui, b.passwords.lerp(r.passwords, p), pal, out);
     extensions_button(ui, b.extensions.lerp(r.extensions, p), pal, out);
     settings_button(ui, b.settings.lerp(r.settings, p), pal, out);
 
@@ -438,6 +448,21 @@ fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>
     }
 }
 
+/// A key, for the saved passwords, in the same thin line.
+fn passwords_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>) {
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), uid("passwords"), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Passwords");
+    let s = Stroke::new(1.2, if resp.hovered() { pal.text } else { pal.glyph });
+    ui.painter().circle_stroke(c - Vec2::new(4.0, 0.0), 3.4, s);
+    ui.painter().line_segment([c - Vec2::new(0.6, 0.0), c + Vec2::new(7.5, 0.0)], s);
+    for x in [4.0, 7.0] {
+        ui.painter().line_segment([c + Vec2::new(x, 0.0), c + Vec2::new(x, 3.4)], s);
+    }
+    if resp.clicked() {
+        out.push(Action::Passwords);
+    }
+}
+
 /// A puzzle piece, the usual mark for extensions, in the same thin line.
 fn extensions_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>) {
     let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), uid("extensions"), Sense::click());
@@ -460,7 +485,6 @@ fn extensions_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Actio
 pub enum Setting {
     Choose,
     Remove,
-    Import,
     Close,
 }
 
@@ -482,7 +506,7 @@ fn settings_rect(toolbar: Rect, work_area: Option<Rect>, mut size: Vec2) -> Rect
 
 /// A small window of Aero's own under the block or the page row, filled by `add`.
 /// Returns what `add` did, whether Esc was pressed, and whether the window has the keyboard.
-fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, height: f32, mut add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
+fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, height: f32, keyboard: bool, mut add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
     let size = Vec2::new(SETTINGS_W, height);
     let rect = settings_rect(toolbar, work_area, size);
     let builder = egui::ViewportBuilder::default()
@@ -494,6 +518,7 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
         .with_has_shadow(false)
         .with_resizable(false)
         .with_taskbar(false)
+        .with_active(keyboard)
         .with_always_on_top();
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
         let pal = t::Palette::on(rgb(t::BAR_FILL));
@@ -530,11 +555,11 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
 /// `picture` is the least darkening yours needs, if you have one.
 /// Returns what was clicked, and whether the panel has the keyboard.
 pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
-    let height = if picture.is_some() { 400.0 } else { 344.0 };
+    let height = if picture.is_some() { 388.0 } else { 332.0 };
     let least = picture.unwrap_or(0.0);
     let picture = picture.is_some();
     s.dim = s.dim.max(least);
-    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, height, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, height, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
         ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
@@ -572,15 +597,200 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
         ui.add_space(6.0);
         ui.checkbox(&mut s.restore, egui::RichText::new("Open last time's tabs at start").font(t::semibold(13.5)));
         ui.checkbox(&mut s.block_ads, egui::RichText::new("Block ads and trackers").font(t::semibold(13.5)));
+        ui.checkbox(&mut s.save_logins, egui::RichText::new("Offer to save passwords").font(t::semibold(13.5)));
         ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
         ui.label(text("After restart, older tabs reload after 5 minutes away. Unsaved edits may be lost. Video and scrolling may be less smooth.").color(pal.dim));
-        ui.add_space(6.0);
-        if ui.button(text("Import passwords from Firefox…")).clicked() {
-            click = Some(Setting::Import);
-        }
         click
     });
     (click.or(esc.then_some(Setting::Close)), focused)
+}
+
+/// The password list, while it's open.
+#[derive(Default)]
+pub struct Passwords {
+    pub all: Vec<Login>,
+    pub find: String,
+    /// The one opened up (its place in `all`), whether its password shows, and whether "Delete" was pressed once.
+    pub open: Option<usize>,
+    pub shown: bool,
+    pub deleting: bool,
+    /// Adding one, or changing the open one: site, name and password as typed.
+    pub form: Option<Login>,
+    /// Says what happened, or what's wrong.
+    pub note: String,
+}
+
+/// What was clicked in [`passwords_panel`]; the numbers are places in the list.
+pub enum PasswordClick {
+    Import,
+    CopyName(usize),
+    CopyPassword(usize),
+    Delete(usize),
+    /// Save what's in the form.
+    Save,
+    Close,
+}
+
+/// Your saved passwords, like [`settings_panel`].
+pub fn passwords_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, p: &mut Passwords) -> (Option<PasswordClick>, bool) {
+    let (click, esc, focused) = panel(ctx, "Aero passwords", toolbar, work_area, 440.0, true, |ui, pal| {
+        let mut click = None;
+        let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+        let field = |ui: &mut Ui, value: &mut String, hint: &str, hidden: bool| {
+            ui.visuals_mut().text_cursor.stroke.color = pal.text;
+            ui.visuals_mut().selection.bg_fill = pal.text.gamma_multiply(0.3);
+            let edit = TextEdit::singleline(value)
+                .hint_text(hint)
+                .password(hidden)
+                .font(t::regular(13.0))
+                .text_color(pal.text)
+                .background_color(pal.tile)
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(f32::INFINITY);
+            let resp = ui.add(edit);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
+            resp
+        };
+        ui.label(egui::RichText::new("Passwords").font(t::semibold(13.5)));
+        if !p.note.is_empty() {
+            ui.label(text(&p.note).color(pal.dim));
+        }
+        if let Some(form) = &mut p.form {
+            field(ui, &mut form.origin, "Site, like example.com", false);
+            field(ui, &mut form.user, "Name or email", false);
+            let last = field(ui, &mut form.password, "Password", !p.shown);
+            ui.checkbox(&mut p.shown, text("Show password"));
+            let enter = last.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(text("Save").color(pal.row)).fill(pal.text)).clicked() || enter {
+                    click = Some(PasswordClick::Save);
+                }
+                cancel = ui.button(text("Cancel")).clicked();
+            });
+            if cancel {
+                (p.form, p.shown) = (None, false);
+                p.note.clear();
+            }
+            return click;
+        }
+        ui.horizontal(|ui| {
+            if ui.button(text("Add…")).clicked() {
+                p.form = Some(Login { origin: String::new(), user: String::new(), password: String::new() });
+                (p.open, p.shown) = (None, false);
+                p.note.clear();
+            }
+            if ui.button(text("Import from Firefox…")).clicked() {
+                click = Some(PasswordClick::Import);
+            }
+        });
+        if p.all.is_empty() {
+            ui.label(text("None yet. After you log in somewhere, Aero offers to save the password.").color(pal.dim));
+            return click;
+        }
+        if field(ui, &mut p.find, "Find a site or name", false).changed() {
+            (p.open, p.shown, p.deleting) = (None, false, false);
+        }
+        let find = p.find.trim().to_lowercase();
+        let mut any = false;
+        for (i, l) in p.all.iter().enumerate() {
+            let site = display_parts(&l.origin).0;
+            if !site.contains(&find) && !l.user.to_lowercase().contains(&find) {
+                continue;
+            }
+            any = true;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{site}, {}", l.user)));
+            if resp.hovered() || resp.has_focus() || p.open == Some(i) {
+                ui.painter().rect_filled(r, 8, pal.hover);
+            }
+            let user = if l.user.is_empty() { "no name" } else { &l.user };
+            for (what, y, font, color) in [(site.as_str(), 5.0, t::regular(13.0), pal.text), (user, 22.0, t::regular(12.0), pal.dim)] {
+                let mut job = LayoutJob::single_section(what.to_owned(), TextFormat { font_id: font, color, ..Default::default() });
+                job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 20.0);
+                let line = ui.painter().layout_job(job);
+                ui.painter().galley(r.min + Vec2::new(10.0, y), line, color);
+            }
+            if resp.clicked() {
+                p.open = (p.open != Some(i)).then_some(i);
+                (p.shown, p.deleting) = (false, false);
+                p.note.clear();
+            }
+            if p.open != Some(i) {
+                continue;
+            }
+            if p.shown {
+                ui.add(egui::Label::new(egui::RichText::new(&l.password).font(egui::FontId::monospace(13.0))).wrap());
+            }
+            ui.horizontal_wrapped(|ui| {
+                if p.deleting {
+                    ui.label(text("Delete it for good?"));
+                    if ui.add(egui::Button::new(text("Delete").color(pal.row)).fill(pal.text)).clicked() {
+                        click = Some(PasswordClick::Delete(i));
+                    }
+                    if ui.button(text("Keep")).clicked() {
+                        p.deleting = false;
+                    }
+                    return;
+                }
+                if ui.button(text("Copy password")).clicked() {
+                    click = Some(PasswordClick::CopyPassword(i));
+                }
+                if !l.user.is_empty() && ui.button(text("Copy name")).clicked() {
+                    click = Some(PasswordClick::CopyName(i));
+                }
+                if ui.button(text(if p.shown { "Hide" } else { "Show" })).clicked() {
+                    p.shown = !p.shown;
+                }
+                if ui.button(text("Change…")).clicked() {
+                    p.form = Some(l.clone());
+                }
+                if ui.button(text("Delete…")).clicked() {
+                    p.deleting = true;
+                }
+            });
+        }
+        if !any {
+            ui.label(text("Nothing found.").color(pal.dim));
+        }
+        click
+    });
+    (click.or(esc.then_some(PasswordClick::Close)), focused)
+}
+
+/// The answer to "Save this password?".
+pub enum SaveAnswer {
+    Save,
+    NotNow,
+    Never,
+}
+
+/// Asks whether to save a login just used, or (`update`) its new password. Doesn't take the keyboard
+/// from the page. `armed` is false at first, so a click already on its way doesn't count.
+/// Also returns whether the mouse is over it.
+pub fn save_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, l: &Login, update: bool, armed: bool) -> (Option<SaveAnswer>, bool) {
+    let ((click, over), esc, _) = panel(ctx, "Aero save password", toolbar, work_area, 126.0, false, |ui, pal| {
+        let mut click = None;
+        let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+        let title = if update { "Save the new password?" } else { "Save this password?" };
+        ui.label(egui::RichText::new(title).font(t::semibold(13.5)));
+        let site = display_parts(&l.origin).0;
+        let what = if l.user.is_empty() { site } else { format!("{site} · {}", l.user) };
+        ui.add(egui::Label::new(text(&what).color(pal.dim)).truncate());
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(text("Save").color(pal.row)).fill(pal.text)).clicked() {
+                click = Some(SaveAnswer::Save);
+            }
+            if ui.button(text("Not now")).clicked() {
+                click = Some(SaveAnswer::NotNow);
+            }
+            if !update && ui.button(text("Never here")).clicked() {
+                click = Some(SaveAnswer::Never);
+            }
+        });
+        (click, ui.input(|i| i.pointer.latest_pos()).is_some())
+    });
+    (click.filter(|_| armed).or(esc.then_some(SaveAnswer::NotNow)), over)
 }
 
 /// What was clicked in [`extensions_panel`]; the numbers are places in the list.
@@ -606,7 +816,7 @@ pub enum Store {
 /// Your extensions, like [`settings_panel`].
 pub fn extensions_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, list: &[Extension], store: &Store) -> (Option<ExtensionClick>, bool) {
     let height = 148.0 + 38.0 * list.len().min(8) as f32 + if matches!(store, Store::None) { 0.0 } else { 40.0 };
-    let (click, esc, focused) = panel(ctx, "Aero extensions", toolbar, work_area, height, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, "Aero extensions", toolbar, work_area, height, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
         ui.label(egui::RichText::new("Extensions").font(t::semibold(13.5)));
@@ -1387,7 +1597,7 @@ mod tests {
         assert_eq!(fit_row(1200.0, Some(80.0)), (t::PILL_W, Some(80.0)));
         assert_eq!(fit_row(400.0, Some(80.0)), (182.0, None)); // the label goes before the address gets tiny
         // The smallest window, with a wide profile button and a download running.
-        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 72.0 - 34.0;
+        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 109.0 - 34.0;
         let (pill, label) = fit_row(smallest, Some(80.0));
         assert!(label.is_none() && pill + t::MIN_TAB_W + 34.0 + 44.0 + 30.0 <= smallest, "{pill}");
     }
