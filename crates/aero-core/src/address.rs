@@ -13,7 +13,8 @@ pub fn resolve(input: &str) -> Option<String> {
     }
     if !text.contains(char::is_whitespace) && looks_like_host(text) {
         let host = text.split(['/', '?', '#']).next().unwrap_or(text);
-        let local = host.starts_with("localhost") || host.starts_with("127.");
+        let name = host.split(':').next().unwrap_or(host);
+        let local = name == "localhost" || name.parse().is_ok_and(|ip: std::net::Ipv4Addr| ip.is_loopback());
         return Some(format!("{}://{text}", if local { "http" } else { "https" }));
     }
     Some(format!("{SEARCH}{}", encode(text)))
@@ -46,13 +47,26 @@ fn encode(text: &str) -> String {
 }
 
 /// Splits a URL for the address pill: the host (shown bright) and the rest (shown dim).
-/// "https://www.example.com/a?b" → ("example.com", "/a?b"). The scheme and "www." are hidden.
+/// "https://www.example.com/a?b" → ("example.com", "/a?b"). The scheme and "www." are hidden, and
+/// so is a login before "@": "google.com@evil.com" is evil.com, and must look like it.
 pub fn display_parts(url: &str) -> (String, String) {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let (web, rest) = url.split_once("://").map_or((false, url), |(_, r)| (true, r));
     let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (host, path) = rest.split_at(cut);
+    let host = if web { host.rsplit('@').next().unwrap_or(host) } else { host };
+    let host = host.strip_prefix("www.").unwrap_or(host);
     (host.to_owned(), if path == "/" { String::new() } else { path.to_owned() })
+}
+
+/// Cuts a site name that's too long at its start, where a fake site puts the real one's name:
+/// "accounts.google.com.evil.example" → "….evil.example".
+pub fn keep_end(host: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(host) {
+        return host.to_owned();
+    }
+    let starts: Vec<usize> = host.char_indices().map(|(i, _)| i).skip(1).collect();
+    let i = starts.partition_point(|&s| !fits(&format!("…{}", &host[s..])));
+    format!("…{}", starts.get(i).map_or("", |&s| &host[s..]))
 }
 
 #[cfg(test)]
@@ -67,6 +81,9 @@ mod tests {
         assert_eq!(resolve("localhost:3000").as_deref(), Some("http://localhost:3000"));
         assert_eq!(resolve("127.0.0.1:8080/a").as_deref(), Some("http://127.0.0.1:8080/a"));
         assert_eq!(resolve("about:blank").as_deref(), Some("about:blank"));
+        // Only this PC itself may skip https.
+        assert_eq!(resolve("127.evil.com").as_deref(), Some("https://127.evil.com"));
+        assert_eq!(resolve("localhost.evil.com").as_deref(), Some("https://localhost.evil.com"));
     }
 
     #[test]
@@ -84,5 +101,15 @@ mod tests {
         assert_eq!(display_parts("https://www.google.com/search?q=hth"), ("google.com".into(), "/search?q=hth".into()));
         assert_eq!(display_parts("https://example.com/"), ("example.com".into(), String::new()));
         assert_eq!(display_parts("about:blank"), ("about:blank".into(), String::new()));
+    }
+
+    #[test]
+    fn a_fake_site_cannot_show_a_real_ones_name() {
+        assert_eq!(display_parts("https://google.com:pass@evil.com/x"), ("evil.com".into(), "/x".into()));
+        assert_eq!(display_parts("https://evil.com/@google.com").0, "evil.com");
+        let short = |s: &str| s.chars().count() <= 14;
+        assert_eq!(keep_end("accounts.google.com.evil.example", short), "….evil.example");
+        assert_eq!(keep_end("example.com", short), "example.com");
+        assert_eq!(keep_end("example.com", |_| false), "…");
     }
 }

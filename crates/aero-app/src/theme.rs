@@ -38,6 +38,9 @@ pub const MIN_TAB_W: f32 = 110.0; // narrower than this and the tab strip scroll
 pub const RADIUS: u8 = 16;
 pub const ROW_H: f32 = 40.0; // the one row above an open page (thin, like Helium's compact layout)
 pub const PILL_W: f32 = 300.0;
+/// The page window can't be made smaller than this: everything in the row still fits.
+pub const PAGE_MIN: [f32; 2] = [520.0, 320.0];
+pub const EDGE: f32 = 7.0; // how far in from the page window's edge the mouse can grab it to resize
 /// With a page open the window grows to this share of the screen, centred.
 pub const PAGE_SCREEN_SHARE: f32 = 0.8;
 pub const GROW_SECS: f32 = 0.28;
@@ -114,6 +117,15 @@ pub struct Palette {
     pub tile_active: Color32,
 }
 
+/// The least a picture must be darkened so white text reads on it (4.5:1), going by the
+/// lightest tenth of it.
+pub fn needed_dim(picture: &egui::ColorImage) -> f32 {
+    let mut light: Vec<f32> = picture.pixels().iter().step_by(97).map(|c| luminance(*c)).collect();
+    light.sort_by(f32::total_cmp);
+    let brightest = light.get(light.len() * 9 / 10).copied().unwrap_or(0.0);
+    (0..=18).map(|i| i as f32 * 0.05).find(|d| contrast(1.0, brightest * (1.0 - d).powf(2.2)) >= 4.5).unwrap_or(0.9)
+}
+
 impl Palette {
     /// The same colours, `a` of the way visible (0 = see-through).
     pub fn faded(self, a: f32) -> Self {
@@ -129,6 +141,39 @@ impl Palette {
             pill: f(self.pill),
             tile: f(self.tile),
             tile_active: f(self.tile_active),
+        }
+    }
+
+    /// For the block with your own picture behind it: white ink, and see-through fills.
+    pub fn over_picture() -> Self {
+        let white = |a: f32| Color32::WHITE.gamma_multiply(a);
+        Palette {
+            text: Color32::WHITE,
+            dim: white(0.82),
+            glyph: white(0.9),
+            line: white(0.16),
+            active: white(0.18),
+            hover: white(0.1),
+            tile: Color32::from_black_alpha(110),
+            tile_active: Color32::from_black_alpha(110),
+            ..Self::dark()
+        }
+    }
+
+    /// Part of the way (0–1) from these colours to `to`.
+    pub fn toward(self, to: Self, k: f32) -> Self {
+        let f = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
+        Palette {
+            row: f(self.row, to.row),
+            text: f(self.text, to.text),
+            dim: f(self.dim, to.dim),
+            glyph: f(self.glyph, to.glyph),
+            line: f(self.line, to.line),
+            active: f(self.active, to.active),
+            hover: f(self.hover, to.hover),
+            pill: f(self.pill, to.pill),
+            tile: f(self.tile, to.tile),
+            tile_active: f(self.tile_active, to.tile_active),
         }
     }
 
@@ -176,6 +221,17 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_text_reads_on_any_picture() {
+        let dim = |v: u8| needed_dim(&egui::ColorImage::filled([40, 40], Color32::from_gray(v)));
+        assert_eq!(dim(0), 0.0);
+        for v in [120, 190, 255] {
+            let shown = (v as f32 * (1.0 - dim(v))).round() as u8; // how painting black over it ends up
+            assert!(contrast(1.0, luminance(Color32::from_gray(shown))) >= 4.4, "{v}");
+        }
+        assert!(dim(255) < 0.7);
+    }
 
     #[test]
     fn ink_contrasts_with_row() {

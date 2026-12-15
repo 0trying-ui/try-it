@@ -54,6 +54,14 @@ pub fn is_foreground(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == hwnd
 }
 
+/// Brings Aero's main window back in front, after one of its small windows had the keyboard.
+#[cfg(windows)]
+pub fn to_front(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _) };
+    }
+}
+
 /// Gives the keyboard back to Aero's own window (from a page), so typing reaches the address field.
 #[cfg(windows)]
 pub fn take_keyboard(hwnd: isize) {
@@ -73,6 +81,101 @@ pub fn set_window_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
 
 #[cfg(not(windows))]
 pub fn set_window_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+/// Lets the mouse grab the page window's edges. Pages fill the window and would take those
+/// clicks, so an invisible child window, only `edge` pixels wide all round, lies on top of them
+/// and hands its clicks to Aero's window as "resize from this side". `None` takes it away.
+#[cfg(windows)]
+pub fn resize_edges(hwnd: isize, edge: Option<i32>) {
+    use std::cell::Cell;
+    use windows_sys::core::w;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    thread_local!(static FRAME: Cell<(HWND, [i32; 3])> = const { Cell::new((std::ptr::null_mut(), [0; 3])) });
+
+    if hwnd == 0 {
+        return;
+    }
+    let (mut frame, last) = FRAME.get();
+    unsafe {
+        let Some(edge) = edge else {
+            if !frame.is_null() && last != [0; 3] {
+                ShowWindow(frame, SW_HIDE);
+                FRAME.set((frame, [0; 3]));
+            }
+            return;
+        };
+        if frame.is_null() {
+            let class = WNDCLASSW { lpfnWndProc: Some(edge_window), lpszClassName: w!("AeroEdges"), ..std::mem::zeroed() };
+            RegisterClassW(&class);
+            frame = CreateWindowExW(WS_EX_LAYERED, w!("AeroEdges"), w!(""), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd as _, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            if frame.is_null() {
+                return;
+            }
+            // As good as invisible. Fully invisible (0) would let clicks fall through.
+            SetLayeredWindowAttributes(frame, 0, 1, LWA_ALPHA);
+        }
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(hwnd as _, &mut r);
+        let now = [r.right, r.bottom, edge];
+        if now != last {
+            let ring = CreateRectRgn(0, 0, r.right, r.bottom);
+            let inside = CreateRectRgn(edge, edge, r.right - edge, r.bottom - edge);
+            CombineRgn(ring, ring, inside, RGN_DIFF);
+            DeleteObject(inside);
+            SetWindowRgn(frame, ring, 0); // Windows owns the region from here
+            SetWindowLongPtrW(frame, GWLP_USERDATA, edge as _);
+        }
+        // Also when a new page has been put on top of it.
+        if now != last || GetTopWindow(hwnd as _) != frame {
+            SetWindowPos(frame, HWND_TOP, 0, 0, r.right, r.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        FRAME.set((frame, now));
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn edge_window(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        match msg {
+            WM_NCHITTEST => {
+                let mut r = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut r);
+                let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                // Corners reach a little further along the sides, so they're easy to hit.
+                let corner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32 * 3;
+                let edge = corner / 3;
+                let (left, right) = (x < r.left + edge, x >= r.right - edge);
+                let (top, bottom) = (y < r.top + edge, y >= r.bottom - edge);
+                let (near_left, near_right) = (x < r.left + corner, x >= r.right - corner);
+                let (near_top, near_bottom) = (y < r.top + corner, y >= r.bottom - corner);
+                (match () {
+                    _ if (top && near_left) || (left && near_top) => HTTOPLEFT,
+                    _ if (top && near_right) || (right && near_top) => HTTOPRIGHT,
+                    _ if (bottom && near_left) || (left && near_bottom) => HTBOTTOMLEFT,
+                    _ if (bottom && near_right) || (right && near_bottom) => HTBOTTOMRIGHT,
+                    _ if left => HTLEFT,
+                    _ if right => HTRIGHT,
+                    _ if top => HTTOP,
+                    _ => HTBOTTOM,
+                }) as isize
+            }
+            WM_NCLBUTTONDOWN => {
+                ReleaseCapture();
+                PostMessageW(GetParent(hwnd), WM_NCLBUTTONDOWN, w, l);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resize_edges(_hwnd: isize, _edge: Option<i32>) {}
 
 /// A plain Windows message box, for problems Aero can't show in its own window.
 #[cfg(windows)]
@@ -100,15 +203,124 @@ fn message_box(title: &str, text: &str, style: u32) -> i32 {
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), style | MB_SETFOREGROUND) }
 }
 
+/// Locks bytes to this Windows account (DPAPI): another account, or the file copied to another
+/// PC, can't open them.
+#[cfg(windows)]
+pub fn lock(bytes: &[u8]) -> Option<Vec<u8>> {
+    dpapi(bytes, true)
+}
+
+#[cfg(windows)]
+pub fn unlock(bytes: &[u8]) -> Option<Vec<u8>> {
+    dpapi(bytes, false)
+}
+
+#[cfg(windows)]
+fn dpapi(bytes: &[u8], lock: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::*;
+    let input = CRYPT_INTEGER_BLOB { cbData: bytes.len().try_into().ok()?, pbData: bytes.as_ptr().cast_mut() };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        let done = if lock {
+            CryptProtectData(&input, windows::core::PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        done.ok()?;
+        let copy = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+        Some(copy)
+    }
+}
+
+/// Windows' "Open file" window, for one kind of file: its name ("Pictures") and endings ("*.png;*.jpg").
+#[cfg(windows)]
+pub fn pick_file(hwnd: isize, title: &str, kind: &str, endings: &str) -> Option<std::path::PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        let (kind, endings) = (HSTRING::from(kind), HSTRING::from(endings));
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(endings.as_ptr()) }]).ok()?;
+        dialog.Show(Some(HWND(hwnd as _))).ok()?;
+        let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let picked = path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast()));
+        picked.map(Into::into)
+    }
+}
+
+/// Opens File Explorer with the file selected, or just its folder while the file isn't there yet.
+#[cfg(windows)]
+pub fn show_in_folder(file: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let mut explorer = std::process::Command::new("explorer.exe");
+    match file.parent() {
+        _ if file.exists() => explorer.raw_arg(format!("/select,\"{}\"", file.display())),
+        Some(dir) => explorer.arg(dir),
+        None => return,
+    };
+    let _ = explorer.spawn();
+}
+
+#[cfg(not(windows))]
+pub fn lock(_bytes: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn unlock(_bytes: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_file(_hwnd: isize, _title: &str, _kind: &str, _endings: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn show_in_folder(_file: &std::path::Path) {}
+
+#[cfg(not(windows))]
+pub fn info(title: &str, text: &str) {
+    message(title, text);
+}
+
+#[cfg(not(windows))]
+pub fn ask(_title: &str, _text: &str) -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 pub fn message(title: &str, text: &str) {
     eprintln!("{title}: {text}");
 }
 
-/// Decodes a PNG, JPEG or WebP with Windows' own decoders into `size`×`size` RGBA pixels.
-#[cfg(windows)]
+/// Decodes a PNG, JPEG or WebP into `size`×`size` RGBA pixels.
 pub fn decode_image(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+    decode(bytes, |_, _| (size, size)).map(|(px, _)| px)
+}
+
+/// Decodes a picture to at most `w`×`h`, keeping its shape. Returns RGBA pixels and their size.
+pub fn decode_picture(bytes: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, [usize; 2])> {
+    decode(bytes, |pw, ph| {
+        let k = (w as f32 / pw as f32).min(h as f32 / ph as f32).min(1.0);
+        (((pw as f32 * k) as u32).max(1), ((ph as f32 * k) as u32).max(1))
+    })
+}
+
+/// Decodes with Windows' own decoders, scaled to what `fit` makes of the picture's size, and turned
+/// the right way up (phones save photos sideways, with a note saying so).
+#[cfg(windows)]
+fn decode(bytes: &[u8], fit: impl Fn(u32, u32) -> (u32, u32)) -> Option<(Vec<u8>, [usize; 2])> {
     use windows::Win32::Graphics::Imaging::*;
+    use windows::core::w;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // already done on the UI thread; harmless
@@ -117,19 +329,40 @@ pub fn decode_image(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
         stream.InitializeFromMemory(bytes).ok()?;
         let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?.GetFrame(0).ok()?;
         let scaled = wic.CreateBitmapScaler().ok()?;
-        scaled.Initialize(&frame, size, size, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let turn = || -> Option<u16> {
+            let mut note = PROPVARIANT::default();
+            frame.GetMetadataQueryReader().ok()?.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut note).ok()?;
+            u16::try_from(&note).ok()
+        };
+        let turn = match turn() {
+            Some(3) => WICBitmapTransformRotate180,
+            Some(6) => WICBitmapTransformRotate90,
+            Some(8) => WICBitmapTransformRotate270,
+            _ => WICBitmapTransformRotate0,
+        };
+        let sideways = turn == WICBitmapTransformRotate90 || turn == WICBitmapTransformRotate270;
+        let (mut pw, mut ph) = (0, 0);
+        frame.GetSize(&mut pw, &mut ph).ok()?;
+        let (w, h) = if sideways { fit(ph, pw) } else { fit(pw, ph) };
+        let (sw, sh) = if sideways { (h, w) } else { (w, h) };
+        scaled.Initialize(&frame, sw, sh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let upright = wic.CreateBitmapFlipRotator().ok()?;
+        upright.Initialize(&wic.CreateBitmapFromSource(&scaled, WICBitmapCacheOnLoad).ok()?, turn).ok()?;
         let rgba = wic.CreateFormatConverter().ok()?;
-        rgba.Initialize(&scaled, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut px = vec![0; (size * size * 4) as usize];
-        rgba.CopyPixels(std::ptr::null(), size * 4, &mut px).ok()?;
-        Some(px)
+        rgba.Initialize(&upright, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut px = vec![0; (w * h * 4) as usize];
+        rgba.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some((px, [w as usize, h as usize]))
     }
 }
 
 #[cfg(not(windows))]
-pub fn decode_image(_bytes: &[u8], _size: u32) -> Option<Vec<u8>> {
+fn decode(_bytes: &[u8], _fit: impl Fn(u32, u32) -> (u32, u32)) -> Option<(Vec<u8>, [usize; 2])> {
     None
 }
+
+#[cfg(not(windows))]
+pub fn to_front(_hwnd: isize) {}
 
 #[cfg(not(windows))]
 pub fn take_keyboard(_hwnd: isize) {}
@@ -137,4 +370,15 @@ pub fn take_keyboard(_hwnd: isize) {}
 #[cfg(not(windows))]
 pub fn is_foreground(_hwnd: isize) -> bool {
     false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn locked_bytes_open_again_and_hide_their_text() {
+        let locked = super::lock(b"made-up password").unwrap();
+        assert!(!locked.windows(7).any(|w| w == b"made-up"));
+        assert_eq!(super::unlock(&locked).unwrap(), b"made-up password");
+        assert!(super::unlock(b"not locked by Windows").is_none());
+    }
 }

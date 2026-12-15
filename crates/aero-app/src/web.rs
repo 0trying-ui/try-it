@@ -25,14 +25,48 @@ pub enum WebEvent {
     Icon(TabId, Vec<u8>),
     /// Find in page: which match is selected (from 1; 0 = none), and how many there are.
     Found(TabId, i32, i32),
+    /// A page opened properly, at this address.
+    Visited(TabId, String),
+    Download(Download),
+    /// A login box was clicked, or got ↓. Once a name is picked, answer with [`Web::fill_login`].
+    LoginAsk(TabId, LoginBox),
+    /// The user went on without picking a name.
+    LoginClose(TabId),
+    /// The engine died, and the running downloads with it.
+    DownloadsLost,
     /// Signed in to Google, with this picture (`None`: signed out).
     Account(Option<String>),
-    /// "Go back" on an Aero page in a tab that has nothing to go back to: close the tab.
+    /// The tab has nothing to show: "Go back" on an Aero page with nothing to go back to, or a tab
+    /// that was only opened to download a file.
     Leave(TabId),
     /// One of Aero's shortcuts, pressed while the page had the keyboard.
     Key(egui::Modifiers, egui::Key),
     /// WebView2 is missing or won't start; pages can't open.
     EngineMissing(String),
+}
+
+/// A login box on a page.
+pub struct LoginBox {
+    /// The site: "https://example.com".
+    pub origin: String,
+    /// There's a password box with it.
+    pub password: bool,
+    /// Asked for with ↓, so the keyboard should go to the names.
+    pub keyboard: bool,
+    /// Left, bottom and width, in physical pixels inside the page's area.
+    pub place: [f32; 3],
+}
+
+/// How a download is doing.
+#[derive(Clone, Debug)]
+pub struct Download {
+    pub id: u64,
+    pub file: std::path::PathBuf,
+    pub got: i64,
+    /// 0 or less: the site didn't say.
+    pub total: i64,
+    /// Finished: well (true) or not.
+    pub done: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,10 +110,11 @@ pub use imp::*;
 
 #[cfg(windows)]
 mod imp {
-    use super::{data_dir, PopupId, PxRect, WebEvent};
+    use super::{data_dir, Download, LoginBox, PopupId, PxRect, WebEvent};
     use crate::blocker::{self, Blocker};
     use crate::pages::{self, Problem};
     use aero_core::address::display_parts;
+    use aero_core::logins::safe_origin;
     use aero_core::tabs::TabId;
     use eframe::egui;
     use std::cell::{Cell, RefCell};
@@ -135,6 +170,12 @@ mod imp {
     const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(c || '');
     return m && (m[4] === undefined || +m[4] > 0.9) ? m.slice(1, 4).map(v => Math.round(+v)).join(',') : null;
   };
+  // The colour scheme the page asks for, in its styles or in a <meta>; 'normal' = it says nothing.
+  const scheme = () => {
+    const css = getComputedStyle(document.documentElement).colorScheme;
+    const meta = document.querySelector('meta[name="color-scheme" i]');
+    return css === 'normal' && meta ? meta.content : css;
+  };
   const colorAt = x => {
     for (let el = document.elementFromPoint(x, 1); el; el = el.parentElement) {
       const s = getComputedStyle(el);
@@ -143,12 +184,23 @@ mod imp {
       if (s.backgroundImage !== 'none') return null;
     }
     const dark = matchMedia('(prefers-color-scheme: dark)').matches &&
-      /dark/.test(getComputedStyle(document.documentElement).colorScheme);
+      /dark/.test(scheme());
     return dark ? '18,18,18' : '255,255,255';
+  };
+  // With Windows set to dark, the engine gives a page that names no colour scheme a dark scrollbar,
+  // even a white page. So a light one is told it's light, which is how it's drawn anyway.
+  let toldLight = false;
+  const fixScrollbar = () => {
+    const root = document.documentElement;
+    const c = rgb(getComputedStyle(document.body).backgroundColor) || rgb(getComputedStyle(root).backgroundColor) || '255,255,255';
+    const light = c.split(',').reduce((a, v) => a + +v, 0) > 384;
+    if (light && scheme() === 'normal') { root.style.colorScheme = 'light'; toldLight = true; }
+    else if (!light && toldLight) { root.style.colorScheme = ''; toldLight = false; }
   };
   let sent = '', colorTimer = 0;
   const sendColor = () => {
     if (!document.body) return;
+    fixScrollbar();
     const counts = {}, w = innerWidth;
     for (let i = 0; i < 7; i++) { const c = colorAt(4 + (w - 28) * i / 6); if (c) counts[c] = (counts[c] || 0) + 1; }
     let best = null, n = 0;
@@ -170,6 +222,49 @@ mod imp {
       if (v !== null && v !== account) { account = v; post('account:' + v); }
     };
     addEventListener('load', () => [0, 1500, 5000].forEach(ms => setTimeout(sendAccount, ms)));
+  }
+
+  // Saved logins: says where a clicked login box is, so Aero can list your names under it. The list
+  // is Aero's own window: the page can't see it, hide it or press it. Only the picked login comes back.
+  if (location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const isPassword = el => el instanceof HTMLInputElement && el.type === 'password' && el.autocomplete !== 'new-password';
+    const isText = el => el instanceof HTMLInputElement && /^(text|email|tel)$/.test(el.type);
+    const visible = el => el.offsetWidth > 0 && !el.disabled && !el.readOnly;
+    const inputs = el => [...(el.form || document).querySelectorAll('input')].filter(visible);
+    const isName = el => isText(el) && (el.type === 'email' || /user|email/.test(el.autocomplete) ||
+      /user|e-?mail|login/i.test(el.name + ' ' + el.id) || (el.form && inputs(el).some(isPassword)));
+    let field = null, asked = false;
+    const close = () => { if (asked) post('login:close'); asked = false; };
+    const ask = (e, keyboard) => {
+      const el = e.composedPath()[0];
+      if (!e.isTrusted || !(isPassword(el) || isName(el))) return;
+      field = el;
+      asked = true;
+      const r = el.getBoundingClientRect(), px = devicePixelRatio;
+      post('login:' + [inputs(el).some(isPassword) ? 1 : 0, keyboard, r.left * px, r.bottom * px, r.width * px]);
+    };
+    addEventListener('click', e => { if (!e.composedPath()[0].value) ask(e, 0); }, true);
+    addEventListener('keydown', e => { if (e.key === 'ArrowDown') ask(e, 1); else close(); }, true);
+    addEventListener('pointerdown', close, true);
+    addEventListener('scroll', close, true);
+    addEventListener('resize', close);
+
+    const put = (el, v) => {
+      setValue.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    bridge.addEventListener('message', e => {
+      const m = e.data;
+      if (m.origin !== location.origin) return;
+      if (m.fill && field && field.isConnected) {
+        const all = inputs(field), pass = isPassword(field) ? field : all.find(isPassword);
+        const name = pass === field ? all.slice(0, all.indexOf(field)).filter(isText).pop() : field;
+        if (name && m.fill[0]) put(name, m.fill[0]);
+        if (pass) { put(pass, m.fill[1]); pass.focus(); }
+      }
+    });
   }
 
   const seenClasses = new Set(), seenIds = new Set();
@@ -228,6 +323,14 @@ mod imp {
         /// Tabs whose page was just stopped for a bad certificate.
         cert_stopped: RefCell<HashSet<TabId>>,
         next_popup: Cell<u64>,
+        next_download: Cell<u64>,
+        /// Downloads still running, and the tab each came from.
+        downloads: RefCell<HashMap<u64, (TabId, ICoreWebView2DownloadOperation)>>,
+    }
+
+    /// Whether the page really is what its address says: https, with a good certificate.
+    fn secure(shared: &Shared, url: &str) -> bool {
+        url.starts_with("https://") && !shared.cert_ok.borrow().contains(&display_parts(url).0)
     }
 
     impl Shared {
@@ -271,13 +374,17 @@ mod imp {
         pending: HashMap<TabId, Pending>,
         starting: HashSet<TabId>,
         popups: HashMap<PopupId, (ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>,
+        /// Closed tabs whose page is kept, hidden and empty, until its download ends.
+        closing: HashSet<TabId>,
+        /// Draw pages without the graphics card (see [`aero_core::settings::Settings`]).
+        low_memory: bool,
         /// Secret word for Aero's own pages, so web pages can't press their buttons.
         token: String,
         filters: mpsc::Receiver<Vec<u8>>,
     }
 
     impl Web {
-        pub fn new(ctx: &egui::Context) -> Self {
+        pub fn new(ctx: &egui::Context, low_memory: bool) -> Self {
             let dir = data_dir().join("Filters");
             let (tx, filters) = mpsc::channel();
             let wake = ctx.clone();
@@ -294,6 +401,8 @@ mod imp {
                 cert_ok: RefCell::default(),
                 cert_stopped: RefCell::default(),
                 next_popup: Cell::new(1),
+                next_download: Cell::new(1),
+                downloads: RefCell::default(),
             });
             Self {
                 shared,
@@ -303,6 +412,8 @@ mod imp {
                 pending: HashMap::new(),
                 starting: HashSet::new(),
                 popups: HashMap::new(),
+                closing: HashSet::new(),
+                low_memory,
                 token: secret(),
                 filters,
             }
@@ -326,7 +437,11 @@ mod imp {
                 }
                 Ok(())
             }));
-            let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
+            let options = CoreWebView2EnvironmentOptions::default();
+            if self.low_memory {
+                unsafe { options.set_additional_browser_arguments("--disable-gpu".to_owned()) };
+            }
+            let options: ICoreWebView2EnvironmentOptions = options.into();
             let folder = HSTRING::from(data_dir().join("WebView").as_os_str());
             let started = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &folder, &options, &handler) };
             if let Err(e) = started {
@@ -420,11 +535,27 @@ mod imp {
 
         pub fn close(&mut self, tab: TabId) {
             self.pending.remove(&tab);
-            if let Some(v) = self.views.remove(&tab) {
+            if self.shared.downloads.borrow().values().any(|d| d.0 == tab) {
+                if let Some(v) = self.views.get(&tab) {
+                    let _ = unsafe { v.webview.Navigate(w!("about:blank")) };
+                }
+                self.closing.insert(tab);
+            } else if let Some(v) = self.views.remove(&tab) {
                 let _ = unsafe { v.controller.Close() };
             }
             self.shared.page.borrow_mut().remove(&tab);
             self.shared.blocked.borrow_mut().remove(&tab);
+        }
+
+        /// How safe the tab's connection is: see [`crate::chrome::ChromeState::secure`].
+        pub fn secure(&self, tab: TabId, url: &str) -> Option<bool> {
+            match self.views.get(&tab).and_then(|v| v.problem.as_ref()) {
+                Some((_, Problem::Unsafe)) => return Some(false),
+                Some(_) => return None, // Aero's own page, not the site
+                None => {}
+            }
+            let this_pc = safe_origin(url).is_some_and(|o| o.starts_with("http://"));
+            (url.starts_with("http") && !this_pc).then(|| secure(&self.shared, url))
         }
 
         /// Call every frame: shows the active tab's page at `rect` (when `visible`) and hides
@@ -478,13 +609,20 @@ mod imp {
                         continue; // only background tabs sleep
                     }
                     let hidden = now - v.hidden_since;
-                    if hidden > SUSPEND_AFTER && !v.suspended && !playing_audio(&v.webview) {
+                    let downloading = self.shared.downloads.borrow().values().any(|d| d.0 == tab);
+                    if !downloading && self.closing.remove(&tab) {
+                        discard.push(tab);
+                        continue;
+                    }
+                    // Aero draws nothing while you only read, but sleeping is decided here.
+                    self.shared.ctx.request_repaint_after(Duration::from_secs(60));
+                    if hidden > SUSPEND_AFTER && !v.suspended && !downloading && !playing_audio(&v.webview) {
                         if let Ok(w3) = v.webview.cast::<ICoreWebView2_3>() {
                             let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
                             v.suspended = w3.TrySuspend(&done).is_ok();
                         }
                     }
-                    if hidden > DISCARD_AFTER && !playing_audio(&v.webview) {
+                    if hidden > DISCARD_AFTER && !downloading && !playing_audio(&v.webview) {
                         discard.push(tab);
                     }
                 }
@@ -553,6 +691,8 @@ mod imp {
                         out.push(WebEvent::Loading(tab, false));
                         if !ok {
                             self.failed(tab, status);
+                        } else if let Some(url) = self.shared.page.borrow().get(&tab) {
+                            out.push(WebEvent::Visited(tab, url.clone()));
                         }
                     }
                     Note::Message(tab, msg) => self.message(tab, &msg, &mut out),
@@ -561,7 +701,7 @@ mod imp {
                         self.show_problem(tab, Problem::Crashed, url);
                         out.push(WebEvent::Loading(tab, false));
                     }
-                    Note::BrowserGone => self.restart(),
+                    Note::BrowserGone => self.restart(&mut out),
                     Note::Popup(id, url, args, deferral) => {
                         self.popups.insert(id, (args, deferral));
                         out.push(WebEvent::Popup(id, url));
@@ -670,7 +810,7 @@ mod imp {
 
         /// The engine's main process ended (crash or update): start it again, and remake
         /// pages as their tabs are shown.
-        fn restart(&mut self) {
+        fn restart(&mut self, out: &mut Vec<WebEvent>) {
             if self.views.is_empty() && !matches!(self.env, Env::Ready(_)) {
                 return; // already restarting
             }
@@ -678,6 +818,9 @@ mod imp {
                 let _ = unsafe { v.controller.Close() };
             }
             self.starting.clear();
+            self.closing.clear();
+            self.shared.downloads.borrow_mut().clear();
+            out.push(WebEvent::DownloadsLost);
             self.env = Env::Off;
         }
 
@@ -721,6 +864,17 @@ mod imp {
             let find = self.views.get(&tab).and_then(|v| v.webview.cast::<ICoreWebView2_28>().ok()).and_then(|w| unsafe { w.Find() }.ok());
             if let Some(find) = find {
                 let _ = unsafe { if forward { find.FindNext() } else { find.FindPrevious() } };
+            }
+        }
+
+        /// Fills in the login box that was clicked, if the tab is still on `origin`.
+        pub fn fill_login(&self, tab: TabId, origin: &str, user: &str, password: &str) {
+            let Some(v) = self.views.get(&tab) else { return };
+            let mut p = PWSTR::null();
+            let here = unsafe { v.webview.Source(&mut p) }.ok().and_then(|()| safe_origin(&take_pwstr(p)));
+            if here.as_deref() == Some(origin) {
+                let json = format!("{{\"fill\":[{},{}],\"origin\":{}}}", js_string(user), js_string(password), js_string(origin));
+                let _ = unsafe { v.webview.PostWebMessageAsJson(&HSTRING::from(json)) };
             }
         }
 
@@ -834,6 +988,59 @@ mod imp {
         }));
         webview.add_ContentLoading(&h, &mut token)?;
 
+        // Downloads go to Windows' Downloads folder; Aero shows its own ring instead of Edge's list.
+        if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
+            let s = shared.clone();
+            let h = DownloadStartingEventHandler::create(Box::new(move |wv, args| {
+                let Some(args) = args else { return Ok(()) };
+                args.SetHandled(true)?;
+                // The tab stays on its page, so it gets that page's name and address back.
+                if let Some(wv) = wv {
+                    let (mut url, mut title) = (PWSTR::null(), PWSTR::null());
+                    wv.Source(&mut url)?;
+                    wv.DocumentTitle(&mut title)?;
+                    let (url, title) = (take_pwstr(url), take_pwstr(title));
+                    if url.is_empty() || url.starts_with("about:") {
+                        s.note(Note::App(WebEvent::Leave(tab)));
+                    } else {
+                        s.note(Note::App(WebEvent::Address(tab, url)));
+                        s.note(Note::App(WebEvent::Title(tab, title)));
+                    }
+                }
+                let op = args.DownloadOperation()?;
+                let id = s.next_download.get();
+                s.next_download.set(id + 1);
+                let mut p = PWSTR::null();
+                args.ResultFilePath(&mut p)?;
+                let file = std::path::PathBuf::from(take_pwstr(p));
+                let report = move |s: &Shared, op: Option<ICoreWebView2DownloadOperation>, file: &std::path::Path| {
+                    let Some(op) = op else { return Ok(()) };
+                    let (mut got, mut total, mut state) = (0i64, 0i64, COREWEBVIEW2_DOWNLOAD_STATE::default());
+                    op.BytesReceived(&mut got)?;
+                    op.TotalBytesToReceive(&mut total)?;
+                    op.State(&mut state)?;
+                    let done = match state {
+                        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => Some(true),
+                        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => Some(false),
+                        _ => None,
+                    };
+                    if done.is_some() {
+                        s.downloads.borrow_mut().remove(&id);
+                    }
+                    s.note(Note::App(WebEvent::Download(Download { id, file: file.to_owned(), got, total, done })));
+                    Ok(())
+                };
+                s.downloads.borrow_mut().insert(id, (tab, op.clone()));
+                report(&s, Some(op.clone()), &file)?;
+                let mut token = 0;
+                let (s2, f2) = (s.clone(), file.clone());
+                op.add_BytesReceivedChanged(&BytesReceivedChangedEventHandler::create(Box::new(move |op, _| report(&s2, op, &f2))), &mut token)?;
+                let s2 = s.clone();
+                op.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| report(&s2, op, &file))), &mut token)
+            }));
+            w4.add_DownloadStarting(&h, &mut token)?;
+        }
+
         // Find in page (missing in older engines: then Ctrl+F finds nothing).
         if let Ok(find) = webview.cast::<ICoreWebView2_28>().and_then(|w| w.Find()) {
             let found = move |s: &Shared, find: Option<ICoreWebView2Find>| {
@@ -901,7 +1108,19 @@ mod imp {
                     let src = take_pwstr(src);
                     let host = display_parts(&src).0;
                     let google = src.starts_with("https://") && (host == "google.com" || host.ends_with(".google.com"));
-                    if google || !msg.starts_with("account:") {
+                    if let Some(ask) = msg.strip_prefix("login:") {
+                        // "password box, keyboard, left, bottom, width", or "close".
+                        let n: Vec<f32> = ask.split(',').filter_map(|v| v.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+                        // No passwords for a site whose certificate is bad, even if you went on to it.
+                        let bad_cert = src.starts_with("https://") && !secure(&s, &src);
+                        match (&n[..], safe_origin(&src)) {
+                            (&[password, keyboard, x, y, w], Some(origin)) if !bad_cert => {
+                                let ask = LoginBox { origin, password: password > 0.0, keyboard: keyboard > 0.0, place: [x, y, w] };
+                                s.note(Note::App(WebEvent::LoginAsk(tab, ask)));
+                            }
+                            _ => s.note(Note::App(WebEvent::LoginClose(tab))),
+                        }
+                    } else if google || !msg.starts_with("account:") {
                         s.note(Note::Message(tab, msg));
                     }
                 }
@@ -1076,6 +1295,7 @@ mod imp {
                 '\\' => out.push_str("\\\\"),
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
+                c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
                 '<' => out.push_str("\\u003c"),
                 '\u{2028}' => out.push_str("\\u2028"),
                 '\u{2029}' => out.push_str("\\u2029"),
@@ -1095,7 +1315,7 @@ mod imp_stub {
 
     pub struct Web;
     impl Web {
-        pub fn new(_ctx: &eframe::egui::Context) -> Self {
+        pub fn new(_ctx: &eframe::egui::Context, _low_memory: bool) -> Self {
             Web
         }
         pub fn warm_up(&mut self) {}
@@ -1112,6 +1332,10 @@ mod imp_stub {
         pub fn find(&mut self, _tab: TabId, _text: &str) {}
         pub fn find_next(&mut self, _tab: TabId, _forward: bool) {}
         pub fn focus(&mut self, _tab: TabId) {}
+        pub fn secure(&self, _tab: TabId, _url: &str) -> Option<bool> {
+            None
+        }
+        pub fn fill_login(&self, _tab: TabId, _origin: &str, _user: &str, _password: &str) {}
         pub fn blocking_off(&self, _url: &str) -> bool {
             false
         }

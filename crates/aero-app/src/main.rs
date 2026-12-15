@@ -11,14 +11,17 @@ mod theme;
 mod web;
 
 use aero_core::address;
+use aero_core::logins::{self, Login};
 use aero_core::session;
+use aero_core::settings::Settings;
+use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
-use chrome::{Action, ChromeState};
+use chrome::{Action, Banner, ChromeState, Pick, Ring, Setting};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use web::{PxRect, Web, WebEvent};
+use web::{Download, PxRect, Web, WebEvent};
 
 struct Aero {
     tabs: TabStrip,
@@ -30,6 +33,19 @@ struct Aero {
     /// Finding in this tab's page: the selected match and how many. `input` holds the text.
     find: Option<(TabId, i32, i32)>,
     web: Web,
+    sites: Sites,
+    /// This round's downloads, kept until the ring is clicked after they end.
+    downloads: Vec<Download>,
+    offer: Option<Offer>,
+    /// "Import from Firefox…" was picked; done next frame, once the list is gone.
+    import: bool,
+    settings: Settings,
+    /// When the settings were opened, while they are.
+    settings_open: Option<Instant>,
+    /// "Choose picture…" was clicked; done next frame, like `import`.
+    choose_banner: bool,
+    /// Your own picture behind the block, and the least darkening it needs.
+    banner: Option<(egui::TextureHandle, f32)>,
     /// Aero's own window, which the pages are placed inside (Windows HWND; 0 elsewhere).
     hwnd: isize,
     /// Which layout is drawn: the one-row page layout, or the floating block.
@@ -49,9 +65,26 @@ struct Aero {
     avatar_got: (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
 }
 
+/// The saved names now listed under a login box.
+struct Offer {
+    tab: TabId,
+    origin: String,
+    /// Empty: "Import from Firefox…" is offered instead.
+    users: Vec<String>,
+    /// Where the list goes (points on the screen), its width, and where Aero's window was then.
+    at: Pos2,
+    width: f32,
+    window: Option<Rect>,
+    selected: Option<usize>,
+    focus: bool,
+    since: Instant,
+}
+
 #[derive(Default)]
 struct PageInfo {
     can_go_back: bool,
+    /// The site last counted as visited in this tab, so moving around inside it counts once.
+    visited: String,
     /// When the current load started, while it is loading.
     loading: Option<Instant>,
     /// The colour along the page's top edge, which the row takes on.
@@ -89,6 +122,7 @@ impl Grow {
 impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        let settings = Settings::from_text(&std::fs::read_to_string(settings_file()).unwrap_or_default());
         let mut tabs = TabStrip::new();
         if demo {
             // Same tabs as the design mockup; used for screenshots.
@@ -123,7 +157,15 @@ impl Aero {
             input: String::new(),
             focus_input: true,
             find: None,
-            web: Web::new(&cc.egui_ctx),
+            sites: if demo { Sites::default() } else { Sites::from_text(&std::fs::read_to_string(sites_file()).unwrap_or_default()) },
+            downloads: Vec::new(),
+            offer: None,
+            import: false,
+            web: Web::new(&cc.egui_ctx, settings.low_memory),
+            settings,
+            settings_open: None,
+            choose_banner: false,
+            banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
             hwnd: 0,
             layout_page: false,
             grow: None,
@@ -140,6 +182,7 @@ impl Aero {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         let active = self.tabs.active().map(|t| t.id);
+        self.offer = None;
         // Going anywhere else ends finding.
         if matches!(action, Action::ActivateTab(_) | Action::CloseTab(_) | Action::NewTab | Action::ReopenTab | Action::FocusAddress | Action::Login) {
             self.stop_finding();
@@ -150,7 +193,24 @@ impl Aero {
                 let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
-            Action::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Action::Close => {
+                if self.may_quit() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            Action::Settings => match self.settings_open {
+                Some(_) => self.close_settings(),
+                None => self.settings_open = Some(Instant::now()),
+            },
+            Action::Downloads => {
+                if let Some(bad) = self.downloads.iter().find(|d| d.done == Some(false)) {
+                    let name = bad.file.file_name().unwrap_or_default().to_string_lossy();
+                    platform::message("Download stopped", &format!("{name} didn't finish downloading. Go back to the page and try again."));
+                } else if let Some(d) = self.downloads.last() {
+                    platform::show_in_folder(&d.file);
+                }
+                self.downloads.retain(|d| d.done.is_none());
+            }
             Action::StartDrag => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
             Action::ActivateTab(id) => {
                 self.tabs.activate(id);
@@ -219,6 +279,23 @@ impl Aero {
         self.web.navigate(self.hwnd, tab, url);
     }
 
+    fn ring(&self) -> Option<Ring> {
+        let running: Vec<&Download> = self.downloads.iter().filter(|d| d.done.is_none()).collect();
+        Some(if !running.is_empty() {
+            if running.iter().any(|d| d.total <= 0) {
+                Ring::Busy
+            } else {
+                Ring::Part(running.iter().map(|d| d.got).sum::<i64>() as f32 / running.iter().map(|d| d.total).sum::<i64>() as f32)
+            }
+        } else if self.downloads.iter().any(|d| d.done == Some(false)) {
+            Ring::Failed
+        } else if !self.downloads.is_empty() {
+            Ring::Done
+        } else {
+            return None;
+        })
+    }
+
     fn stop_finding(&mut self) {
         if let Some((tab, ..)) = self.find.take() {
             self.web.find(tab, "");
@@ -226,7 +303,117 @@ impl Aero {
         }
     }
 
+    /// Closing Aero stops running downloads, so ask first.
+    fn may_quit(&self) -> bool {
+        let busy = self.downloads.iter().any(|d| d.done.is_none());
+        !busy || platform::ask("Still downloading", "A file is still downloading. Close Aero and stop it?")
+    }
+
+    /// The list of saved names under a login box, while it's open.
+    fn show_offer(&mut self, ctx: &egui::Context) {
+        let Some(o) = &mut self.offer else { return };
+        let import = o.users.is_empty();
+        let rows = if import { vec!["Import from Firefox…".to_owned()] } else { o.users.clone() };
+        // Not at once, so a page can't slip the list under a click already on its way.
+        let armed = o.since.elapsed() > Duration::from_millis(300);
+        let pick = chrome::login_list(ctx, o.at, o.width, &rows, &mut o.selected, std::mem::take(&mut o.focus), armed);
+        let row = match pick {
+            Pick::Row(row) => row,
+            Pick::Wait(focused) => {
+                let moved = ctx.input(|i| i.viewport().outer_rect) != o.window;
+                if moved || (armed && !focused && !platform::is_foreground(self.hwnd)) {
+                    self.offer = None;
+                }
+                return;
+            }
+            Pick::Close => {
+                self.offer = None;
+                platform::to_front(self.hwnd);
+                return;
+            }
+        };
+        let Some(o) = self.offer.take() else { return };
+        platform::to_front(self.hwnd);
+        if import {
+            self.import = true;
+            return ctx.request_repaint();
+        }
+        self.web.focus(o.tab);
+        let saved = load_logins().unwrap_or_default();
+        if let Some(l) = logins::for_origin(&saved, &o.origin).into_iter().find(|l| l.user == o.users[row]) {
+            self.web.fill_login(o.tab, &o.origin, &l.user, &l.password);
+        }
+    }
+
+    fn close_settings(&mut self) {
+        if self.settings_open.take().is_some() {
+            self.save_settings();
+        }
+    }
+
+    fn save_settings(&self) {
+        if let Err(e) = blocker::write_atomic(&settings_file(), self.settings.to_text().as_bytes()) {
+            eprintln!("aero: couldn't save settings: {e}");
+        }
+    }
+
+    /// The settings, under the right end of the block while they're open.
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        let (Some(since), Some(window)) = (self.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
+        let block = Pos2::new(window.center().x + theme::BLOCK_W / 2.0, window.top() + theme::PAD + theme::BAR_H + theme::STRIP_H);
+        let at = block + Vec2::new(-chrome::SETTINGS_W, 8.0);
+        if since.elapsed() < Duration::from_millis(600) {
+            ctx.request_repaint(); // its window isn't ready for the first frames
+        }
+        let before = self.settings.clone();
+        let (click, focused) = chrome::settings_panel(ctx, at, &mut self.settings, self.banner.as_ref().map(|b| b.1));
+        if self.settings != before {
+            ctx.request_repaint(); // the block shows the change at once
+        }
+        match click {
+            Some(Setting::Choose) => {
+                self.choose_banner = true;
+                self.close_settings(); // it would lie on top of the window for picking a file
+                ctx.request_repaint();
+            }
+            Some(Setting::Remove) => match std::fs::remove_file(banner_file()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => platform::message("Background picture", "The picture couldn't be removed. Please try again."),
+                _ => {
+                    self.banner = None;
+                    ctx.request_repaint();
+                }
+            },
+            Some(Setting::Close) => {
+                self.close_settings();
+                platform::to_front(self.hwnd);
+            }
+            // Gone once you go to another program.
+            None if since.elapsed() > Duration::from_millis(500) && !focused && !platform::is_foreground(self.hwnd) => self.close_settings(),
+            None => {}
+        }
+    }
+
+    /// Lets you pick a picture for behind the block. Aero keeps its own copy.
+    fn pick_banner(&mut self, ctx: &egui::Context) {
+        const TITLE: &str = "Background picture";
+        let Some(file) = platform::pick_file(self.hwnd, TITLE, "Pictures", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif") else { return };
+        let Ok(bytes) = std::fs::read(&file) else {
+            return platform::message(TITLE, "That picture couldn't be opened.");
+        };
+        let Some(texture) = banner_texture(ctx, &bytes) else {
+            return platform::message(TITLE, "Aero can't show that file. Try a PNG or JPG picture.");
+        };
+        if blocker::write_atomic(&banner_file(), &bytes).is_err() {
+            platform::message(TITLE, "The picture couldn't be saved, so it will be gone the next time you open Aero.");
+        }
+        self.banner = Some(texture);
+        self.settings_open = Some(Instant::now()); // back to adjust it
+    }
+
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        if self.tabs.len() == 1 && !self.may_quit() {
+            return;
+        }
         self.web.close(id);
         self.pages.remove(&id);
         if self.tabs.close(id) == CloseOutcome::LastTabClosed {
@@ -241,9 +428,63 @@ impl Aero {
             }
             WebEvent::Title(..) => {}
             WebEvent::Address(tab, url) => {
+                self.offer.take_if(|o| o.tab == tab);
                 self.tabs.set_url(tab, &url);
             }
             WebEvent::History { tab, back } => self.pages.entry(tab).or_default().can_go_back = back,
+            WebEvent::Visited(tab, url) => {
+                let host = address::display_parts(&url).0;
+                let page = self.pages.entry(tab).or_default();
+                if self.remember && page.visited != host && self.sites.visit(&url) {
+                    if let Err(e) = blocker::write_atomic(&sites_file(), self.sites.to_text().as_bytes()) {
+                        eprintln!("aero: couldn't save visited sites: {e}");
+                    }
+                }
+                page.visited = host;
+            }
+            WebEvent::Download(d) => match self.downloads.iter_mut().find(|o| o.id == d.id) {
+                Some(old) => *old = d,
+                None => {
+                    if self.downloads.iter().all(|o| o.done == Some(true)) {
+                        self.downloads.clear();
+                    }
+                    self.downloads.push(d);
+                }
+            },
+            WebEvent::LoginAsk(tab, ask) => {
+                // Only the names are kept; a password is read again once its name is picked.
+                let saved = load_logins();
+                let none = matches!(&saved, Ok(l) if l.is_empty());
+                let saved = saved.unwrap_or_default();
+                let users: Vec<String> = logins::for_origin(&saved, &ask.origin).iter().map(|l| l.user.clone()).collect();
+                let (window, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+                let page = page_rect_px(ctx);
+                self.offer = None;
+                if let (true, Some(inner)) = (!users.is_empty() || (none && ask.password), inner) {
+                    let ppp = ctx.pixels_per_point();
+                    let [x, y, w] = ask.place;
+                    // Inside Aero's own window, wherever the page says the box is.
+                    let (x, y) = (x.clamp(0.0, page.w as f32), y.clamp(0.0, page.h as f32));
+                    self.offer = Some(Offer {
+                        tab,
+                        origin: ask.origin,
+                        users,
+                        at: inner.min + Vec2::new(x, y + page.y as f32) / ppp + Vec2::new(0.0, 4.0),
+                        width: (w / ppp).clamp(220.0, 480.0),
+                        window,
+                        selected: ask.keyboard.then_some(0),
+                        focus: ask.keyboard,
+                        since: Instant::now(),
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(320));
+                }
+            }
+            WebEvent::LoginClose(tab) => {
+                self.offer.take_if(|o| o.tab == tab);
+            }
+            WebEvent::DownloadsLost => {
+                self.downloads.iter_mut().filter(|d| d.done.is_none()).for_each(|d| d.done = Some(false));
+            }
             WebEvent::Found(tab, at, of) => {
                 if let Some(f) = self.find.as_mut().filter(|f| f.0 == tab) {
                     *f = (tab, at, of);
@@ -268,7 +509,9 @@ impl Aero {
             }
             WebEvent::Popup(popup, url) => {
                 self.stop_finding();
-                let id = self.tabs.open(&address::display_parts(&url).0, &url);
+                // Its address shows once the site answers: until then the page that opened it can write
+                // whatever it likes there, and that mustn't pass for the site.
+                let id = self.tabs.open(&address::display_parts(&url).0, "about:blank");
                 self.web.adopt(popup, id);
             }
             WebEvent::Account(Some(url)) if url != self.avatar_url => {
@@ -289,7 +532,13 @@ impl Aero {
                 self.avatar_url.clear();
                 let _ = std::fs::remove_file(avatar_file());
             }
-            WebEvent::Leave(tab) => self.close_tab(ctx, tab),
+            WebEvent::Leave(tab) => {
+                self.tabs.set_url(tab, ""); // nothing worth bringing back
+                if self.tabs.len() == 1 {
+                    self.tabs.open_new_tab();
+                }
+                self.close_tab(ctx, tab);
+            }
             // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
             WebEvent::Key(modifiers, key) => ctx.input_mut(|i| {
                 i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
@@ -336,6 +585,7 @@ impl Aero {
                 // See-through from the start, so the corners show the desktop as the row turns
                 // into the block (the page style's shadow would outline the whole window).
                 platform::style_window(frame, false);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::ZERO)); // the block is smaller
                 let to = Rect::from_min_size(
                     Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top().max(0.0) + 40.0),
                     Vec2::new(theme::WINDOW_W, theme::WINDOW_H),
@@ -357,6 +607,7 @@ impl Aero {
         } else {
             if g.to_page {
                 platform::style_window(frame, true);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(theme::PAGE_MIN.into()));
             } else {
                 self.layout_page = false;
             }
@@ -423,6 +674,78 @@ impl Aero {
     }
 }
 
+fn settings_file() -> std::path::PathBuf {
+    web::data_dir().join("settings.txt")
+}
+
+fn banner_file() -> std::path::PathBuf {
+    web::data_dir().join("banner.img")
+}
+
+/// Sharp at the block's 640 points on a screen zoomed to 200%, and no bigger, to save memory.
+fn banner_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<(egui::TextureHandle, f32)> {
+    let (px, size) = platform::decode_picture(bytes, 1280, 2048)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &px);
+    let dim = theme::needed_dim(&image);
+    Some((ctx.load_texture("banner", image, egui::TextureOptions::LINEAR), dim))
+}
+
+fn sites_file() -> std::path::PathBuf {
+    web::data_dir().join("sites.txt")
+}
+
+fn logins_file() -> std::path::PathBuf {
+    web::data_dir().join("logins.dat")
+}
+
+/// The saved logins; none yet is an empty list. An error means the file is there but can't be opened.
+fn load_logins() -> Result<Vec<Login>, ()> {
+    let locked = match std::fs::read(logins_file()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let text = platform::unlock(&locked).and_then(|b| String::from_utf8(b).ok()).ok_or(())?;
+    logins::from_csv(&text).ok_or(())
+}
+
+/// Copies the passwords from a file exported by Firefox into Aero, locked to this Windows account.
+fn import_logins(hwnd: isize) {
+    const TITLE: &str = "Import passwords from Firefox";
+    platform::info(
+        TITLE,
+        "First, in Firefox:\n\n1. Type about:logins in the address bar and press Enter.\n\
+         2. Click the three dots at the top right, then \"Export passwords\".\n3. Save the file.\n\n\
+         Then click OK here and pick that file.",
+    );
+    let Some(file) = platform::pick_file(hwnd, TITLE, "Exported passwords", "*.csv") else { return };
+    let new = std::fs::read_to_string(&file).ok().and_then(|t| logins::from_csv(&t));
+    let Some(new) = new.filter(|n| !n.is_empty()) else {
+        return platform::message(TITLE, "There are no passwords in that file that Aero can use. Nothing was changed.");
+    };
+    // Never overwrite saved passwords that couldn't be read.
+    let Ok(mut all) = load_logins() else {
+        return platform::message(TITLE, "Aero couldn't open the passwords it already has, so nothing was changed.");
+    };
+    let count = new.len();
+    logins::merge(&mut all, new);
+    let saved = platform::lock(logins::to_csv(&all).as_bytes()).is_some_and(|b| blocker::write_atomic(&logins_file(), &b).is_ok());
+    if !saved {
+        return platform::message(TITLE, "Aero couldn't save the passwords. Nothing was changed.");
+    }
+    let delete = platform::ask(
+        TITLE,
+        &format!(
+            "{count} passwords are now in Aero, locked to your Windows account.\n\n\
+             The exported file can be read by anyone who opens it. Delete it now?\n\n{}",
+            file.display()
+        ),
+    );
+    if delete && std::fs::remove_file(&file).is_err() {
+        platform::message(TITLE, "The exported file couldn't be deleted. Please delete it yourself.");
+    }
+}
+
 fn session_file() -> std::path::PathBuf {
     web::data_dir().join("session.txt")
 }
@@ -476,6 +799,12 @@ impl eframe::App for Aero {
             self.hwnd = platform::hwnd(frame);
         }
         let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.import) {
+            import_logins(self.hwnd);
+        }
+        if std::mem::take(&mut self.choose_banner) {
+            self.pick_banner(&ctx);
+        }
         for event in self.web.events() {
             self.on_web_event(&ctx, event);
         }
@@ -484,7 +813,7 @@ impl eframe::App for Aero {
         }
         self.update_layout(&ctx, frame);
 
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || platform::is_foreground(self.hwnd);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || platform::is_foreground(self.hwnd) || self.offer.is_some() || self.settings_open.is_some();
         let active = self.tabs.active().map(|t| (t.id, t.url.clone()));
         let page = active.as_ref().and_then(|(id, _)| self.pages.get(id));
         let blocked = match (&active, page) {
@@ -494,7 +823,11 @@ impl eframe::App for Aero {
         };
         let state = ChromeState {
             tabs: &self.tabs,
+            sites: &self.sites,
+            banner: self.banner.as_ref().map(|(t, least)| Banner { texture: t.id(), size: t.resolution_vec2(), dim: self.settings.dim.max(*least), at: self.settings.at }),
+            download: self.ring(),
             window_focused: focused,
+            secure: active.as_ref().and_then(|(id, url)| self.web.secure(*id, url)),
             page: self.page_amount(),
             growing: self.grow.as_ref().is_some_and(|g| g.to_page),
             focus_input: self.focus_input,
@@ -527,11 +860,23 @@ impl eframe::App for Aero {
 
         // The page appears once the window has finished growing.
         let active = self.tabs.active().map(|t| (t.id, t.url.as_str()));
-        self.web.layout(self.hwnd, active, page_rect_px(&ctx), self.layout_page && self.grow.is_none());
+        let page_open = self.layout_page && self.grow.is_none();
+        self.web.layout(self.hwnd, active, page_rect_px(&ctx), page_open);
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        platform::resize_edges(self.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));
+        if !page_open || active.map(|a| a.0) != self.offer.as_ref().map(|o| o.tab) {
+            self.offer = None;
+        }
+        self.show_offer(&ctx);
+        if self.layout_page {
+            self.close_settings(); // they belong to the block
+        }
+        self.show_settings(&ctx);
         self.save_session(false);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close_settings();
         self.save_session(true);
     }
 

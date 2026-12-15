@@ -1,0 +1,4 @@
+# Windows builds: carry Microsoft's C runtime inside Aero.exe (a fresh PC may not have it), and load
+# Windows' own libraries only from System32, never from the folder Aero was started in (Downloads).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
