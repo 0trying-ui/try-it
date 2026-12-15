@@ -34,6 +34,8 @@ pub enum WebEvent {
     LoginClose(TabId),
     /// The engine died, and the running downloads with it.
     DownloadsLost,
+    /// The engine can't run the extension with this id.
+    ExtensionFailed(String),
     /// Signed in to Google, with this picture (`None`: signed out).
     Account(Option<String>),
     /// The tab has nothing to show: "Go back" on an Aero page with nothing to go back to, or a tab
@@ -340,6 +342,8 @@ mod imp {
         cert_ok: RefCell<HashSet<String>>,
         /// Tabs whose page was just stopped for a bad certificate.
         cert_stopped: RefCell<HashSet<TabId>>,
+        /// Extensions the engine should have, and whether each is on. `None`: never had any.
+        extensions: RefCell<Option<Vec<(String, bool)>>>,
         next_popup: Cell<u64>,
         next_download: Cell<u64>,
         /// Downloads still running, and the tab each came from.
@@ -401,6 +405,8 @@ mod imp {
         /// Secret word for Aero's own pages, so web pages can't press their buttons.
         token: String,
         filters: mpsc::Receiver<Vec<u8>>,
+        /// The running engine has been given the extensions.
+        extensions_set: bool,
     }
 
     impl Web {
@@ -420,6 +426,7 @@ mod imp {
                 blocked: RefCell::default(),
                 cert_ok: RefCell::default(),
                 cert_stopped: RefCell::default(),
+                extensions: RefCell::default(),
                 next_popup: Cell::new(1),
                 next_download: Cell::new(1),
                 downloads: RefCell::default(),
@@ -436,6 +443,7 @@ mod imp {
                 low_memory,
                 token: secret(),
                 filters,
+                extensions_set: false,
             }
         }
 
@@ -461,6 +469,8 @@ mod imp {
             if self.low_memory {
                 unsafe { options.set_additional_browser_arguments("--disable-gpu".to_owned()) };
             }
+            unsafe { options.set_are_browser_extensions_enabled(true) }; // costs no memory until one is added
+            self.extensions_set = false;
             let options: ICoreWebView2EnvironmentOptions = options.into();
             let folder = HSTRING::from(data_dir().join("WebView").as_os_str());
             let started = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &folder, &options, &handler) };
@@ -527,6 +537,9 @@ mod imp {
             let Env::Ready(env) = &self.env else { return };
             if let Err(e) = unsafe { wire(&self.shared, env, tab, &controller, &webview) } {
                 eprintln!("aero: setting up a page failed: {e:?}");
+            }
+            if !std::mem::replace(&mut self.extensions_set, true) {
+                let _ = unsafe { give_extensions(&self.shared, &webview) };
             }
             unsafe {
                 let _ = controller.SetIsVisible(false);
@@ -962,6 +975,14 @@ mod imp {
             }
         }
 
+        /// Which extensions there are, and whether each is on. The engine gets them with its first page.
+        pub fn set_extensions(&mut self, wanted: Vec<(String, bool)>) {
+            *self.shared.extensions.borrow_mut() = Some(wanted);
+            if let Some(v) = self.views.values().next() {
+                let _ = unsafe { give_extensions(&self.shared, &v.webview) };
+            }
+        }
+
         /// Turns the ad blocker off for the tab's site (or back on) and reloads the page.
         pub fn toggle_blocking(&mut self, tab: TabId, url: &str) {
             self.shared.blocker.borrow_mut().toggle(url);
@@ -975,6 +996,58 @@ mod imp {
                 let _ = unsafe { v.controller.Close() };
             }
         }
+    }
+
+    /// Adds, removes and switches the engine's extensions until they match `shared.extensions`.
+    unsafe fn give_extensions(shared: &Rc<Shared>, webview: &ICoreWebView2) -> windows::core::Result<()> {
+        if shared.extensions.borrow().is_none() {
+            return Ok(());
+        }
+        let profile: ICoreWebView2Profile7 = webview.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+        let (s, p) = (shared.clone(), profile.clone());
+        let have = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+            result?;
+            let (Some(list), Some(mut wanted)) = (list, s.extensions.borrow().clone()) else { return Ok(()) };
+            let mut n = 0;
+            list.Count(&mut n)?;
+            for i in 0..n {
+                let ext = list.GetValueAtIndex(i)?;
+                let (mut id, mut on) = (PWSTR::null(), BOOL(0));
+                ext.Id(&mut id)?;
+                ext.IsEnabled(&mut on)?;
+                let id = take_pwstr(id);
+                match wanted.iter().position(|w| w.0 == id).map(|i| wanted.swap_remove(i).1) {
+                    Some(want) if want != on.as_bool() => {
+                        ext.Enable(want, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(()))))?;
+                    }
+                    Some(_) => {}
+                    // One you removed. The engine lists its own as well (its PDF viewer), which have no folder here.
+                    None if crate::extensions::folder(&id).is_dir() => {
+                        let gone = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |result| {
+                            if result.is_ok() {
+                                let _ = std::fs::remove_dir_all(crate::extensions::folder(&id));
+                            }
+                            Ok(())
+                        }));
+                        ext.Remove(&gone)?;
+                    }
+                    None => {}
+                }
+            }
+            for (id, _) in wanted.into_iter().filter(|w| w.1) {
+                let folder = HSTRING::from(crate::extensions::folder(&id).as_os_str());
+                let s = s.clone();
+                let added = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, _| {
+                    if result.is_err() {
+                        s.note(Note::App(WebEvent::ExtensionFailed(id)));
+                    }
+                    Ok(())
+                }));
+                p.AddBrowserExtension(&folder, &added)?;
+            }
+            Ok(())
+        }));
+        profile.GetBrowserExtensions(&have)
     }
 
     /// Settings and event handlers for a new page.
@@ -1403,6 +1476,7 @@ mod imp_stub {
         }
         pub fn toggle_blocking(&mut self, _tab: TabId, _url: &str) {}
         pub fn set_blocking(&mut self, _on: bool) {}
+        pub fn set_extensions(&mut self, _wanted: Vec<(String, bool)>) {}
     }
 }
 #[cfg(not(windows))]

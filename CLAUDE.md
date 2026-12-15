@@ -32,13 +32,14 @@ Repo: `github.com/0trying-ui/try-it` (private, branch `main`).
 ## Code layout
 | Path | What |
 |---|---|
-| `crates/aero-core` | Logic with no UI: `tabs.rs` (tab strip model), `address.rs` (typed text → URL or Google search; host/path split for the address pill), `session.rs` (open tabs saved as text), `sites.rs` (visited sites, for finishing their names), `logins.rs` (Firefox CSV, which login belongs to which site), `settings.rs` (saved settings). Unit tests in each |
+| `crates/aero-core` | Logic with no UI: `tabs.rs` (tab strip model), `address.rs` (typed text → URL or Google search; host/path split for the address pill), `session.rs` (open tabs saved as text), `sites.rs` (visited sites, for finishing their names), `logins.rs` (Firefox CSV, which login belongs to which site), `settings.rs` (saved settings), `extensions.rs` (list of extensions, reading .crx packages). Unit tests in each |
 | `crates/aero-app/src/main.rs` | App start, window options, applies actions, grow/shrink between block and page window, per-tab page state (colour, loading, blocked count), saving tabs, crash log |
 | `crates/aero-app/src/chrome.rs` | Draws and handles the block and the one-row page layout: window buttons, search bar, tabs (with slide/grow animations), address pill, "N blocked" label, loading line, shortcuts |
 | `crates/aero-app/src/theme.rs` | Colours, sizes, fonts, `Palette::on(row colour)` (tested for 4.5:1 text contrast) |
 | `crates/aero-app/src/platform.rs` | Windows: window styling (floating block vs page window), moving/resizing in one step, the invisible edges that resize the page window (`resize_edges`), message boxes, locking bytes to the Windows account (DPAPI) |
 | `crates/aero-app/src/web.rs` | Pages through **WebView2** (`webview2-com`): one WebView2 per tab inside Aero's window, under the 40px row. Callbacks only queue notes; `Web::events()` acts on them each frame. Also: the script injected into pages (top-edge colour, cosmetic ad hiding, bridge for Aero's error pages), shortcuts from inside pages, popups → tabs, sleeping tabs. Stub on non-Windows |
 | `crates/aero-app/src/blocker.rs` | Ad/tracker/cookie-banner blocker (Brave's `adblock` crate). Lists downloaded with Windows' own curl into `%LOCALAPPDATA%\Aero\Filters`, refreshed every 4 days; per-site off switch |
+| `crates/aero-app/src/extensions.rs` | Downloads an extension from the Chrome Web Store, checks its key belongs to the id asked for, unpacks it with Windows' own tar |
 | `crates/aero-app/src/pages.rs` | Aero's own error pages: offline, site not answering, page crashed, unsafe certificate |
 | `crates/aero-app/src/install.rs` | Built-in installer/uninstaller (Windows) |
 | `crates/aero-app/assets/` | Inter fonts, app icon (`aero.ico` for the exe via `build.rs` + `embed-resource`; `aero-64.rgba` for the window). Icon made by `design/components/app-icon.js` (Floating A) |
@@ -67,7 +68,7 @@ Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped �
 
 **Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds Start menu and desktop shortcuts and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
 
-**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `Icons\` (one small picture per site, for the tabs), `sites.txt` (visited sites: count and name), `logins.dat` (passwords copied from Firefox, locked with DPAPI), `account.img` (your Google picture), `banner.img` (your background picture), `settings.txt`, `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
+**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `Icons\` (one small picture per site, for the tabs), `sites.txt` (visited sites: count and name), `logins.dat` (passwords copied from Firefox, locked with DPAPI), `account.img` (your Google picture), `banner.img` (your background picture), `settings.txt`, `extensions.txt` and `Extensions\<id>\` (added extensions), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
 Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window manager.
 
 ## What works now
@@ -84,10 +85,12 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Downloads: files go to Downloads; a small ring by the address fills, and stays full until clicked (opens the folder with the file selected). "!" = failed. A tab opened only for a download closes itself; closing a tab lets its download finish; closing Aero asks first.
 - Saved logins: click an empty login box (or ↓) and the saved names show under it. **The list is Aero's own small window (`chrome::login_list`), never part of the page**: a page could otherwise hide it under a fake button and get the password (tested). With no logins yet it offers "Import from Firefox…" (a CSV the person exports; Aero offers to delete it after). Only https with a good certificate or this PC, exact site (with or without www), never in frames. Newly typed passwords are still saved by WebView2 itself.
 - Lock only for https with a good certificate; otherwise "Not secure" ("!" when narrow). Site names too long for the pill are cut at the start.
-- The page window resizes by its edges and corners (7 px), no smaller than 600×320; in a narrow window the address shrinks, then "N blocked" goes.
+- The page window resizes by its edges and corners (7 px), no smaller than 640×320; in a narrow window the address shrinks, then "N blocked" goes.
 - Settings (two-slider mark left of −, on the block and the page row): a small window of its own (`chrome::settings_panel`), kept on the current screen. Search engine (Google / DuckDuckGo / Bing), open last time's tabs or not, ad blocking for every site (open pages reload when next shown), import passwords. Your own background picture behind the block (Choose / Change / Remove, Darken, Position); it fades out as the window grows. Text over it stays readable: `theme::needed_dim` works out the least darkening per picture. "Use less memory" runs the engine with `--disable-gpu` from the next start, doesn't start it while you type, and lets go of all but the most recent hidden tab after 5 min.
 - A light page that names no colour scheme is told it's light (`fixScrollbar` in the page script); otherwise the engine gives it a dark scrollbar when Windows is dark. The engine switch `UsedColorSchemeRootScrollbars` did not help.
 - Memory by part (15 Dec 2026, as Task Manager counts it): no page 71 MB; example.com 168; Wikipedia 286 = Aero 75, engine 45, graphics 58, the page itself 108. With "Use less memory" 242. Merging engine processes or dropping the spare one saved nothing.
+- Extensions (puzzle piece left of settings, on the block and the page row; `chrome::extensions_panel`): on an extension's Chrome Web Store page the list offers "Add …". Aero downloads and unpacks it, says in plain words whether it can see every site, and asks. On/off, Open (its popup or options page, in a tab), Remove. `give_extensions` in `web.rs` makes the engine match `extensions.txt`; the engine also lists its own built-in ones, which are left alone (no folder in `Extensions\`). Not yet: updates, popups that act on the current tab, per-extension buttons.
+- Memory (15 Dec 2026, later build): nothing open 66 MB, Wikipedia 266, with "Use less memory" 222. Allowing extensions costs nothing; a tiny one adds about 10–15 MB. **Low memory is the person's main goal**: measure before and after anything that could change it.
 - Back (a quiet grey ‹, dim when the page can't go back) and Reload (the person asked for it) left of the address pill.
 - The page window is dragged by the empty part of the row only, never by tabs or the address; some empty row is always kept. Tests in `chrome.rs` move a pretend mouse over the row (flicker, dragging).
 - A new page is drawn just below the window until it's ready, as hidden pages aren't drawn at all. Measured: first paint about 0.22 s after the request, scrolling 60 fps; the engine's own start takes about 1 s, once per run.
@@ -107,8 +110,8 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 ## Not done yet (agreed plan, in order)
 1. The open points in `docs/audit-2026-12-15.md` (first: starting Aero twice loses tabs).
    Then history, bookmarks, zoom, print, devtools.
-2. Extensions. WebView2 can load unpacked Chrome extensions (`AreBrowserExtensionsEnabled` + `Profile7::AddBrowserExtension`), but has no Web Store install: Aero would download and unpack the .crx itself. Firefox add-ons through a best-effort compatibility layer.
+2. Extensions: the first version is in (see above). Left: updating them; Firefox add-ons through a best-effort compatibility layer.
 3. Private windows.
 4. Profiles and a password manager; **own sync server** (the person chose this over folder sync).
 
-Still to decide with the person: extension buttons and history on the start screen. (Decided: with a page open the address pill shows the page address, like Chrome.)
+Still to decide with the person: history on the start screen. (Decided: with a page open the address pill shows the page address, like Chrome.)

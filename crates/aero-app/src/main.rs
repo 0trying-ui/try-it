@@ -3,6 +3,7 @@
 
 mod blocker;
 mod chrome;
+mod extensions;
 #[cfg(windows)]
 mod install;
 mod pages;
@@ -11,12 +12,13 @@ mod theme;
 mod web;
 
 use aero_core::address;
+use aero_core::extensions::{self as ext, Extension};
 use aero_core::logins::{self, Login};
 use aero_core::session;
 use aero_core::settings::{Settings, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
-use chrome::{Action, Banner, ChromeState, Pick, Ring, Setting};
+use chrome::{Action, Banner, ChromeState, ExtensionClick, Pick, Ring, Setting, Store};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -44,6 +46,11 @@ struct Aero {
     settings_open: Option<Instant>,
     /// The settings have had the keyboard since they were opened.
     settings_used: bool,
+    /// What's open is the list of extensions, not the settings.
+    show_extensions: bool,
+    extensions: Vec<Extension>,
+    /// The extension being downloaded, its name, and where the result arrives.
+    adding: Option<(String, String, mpsc::Receiver<Result<extensions::Ready, &'static str>>)>,
     /// "Choose picture…" was clicked; done next frame, like `import`.
     choose_banner: bool,
     /// The window is being dragged; the page gets the keyboard back afterwards.
@@ -157,6 +164,10 @@ impl Aero {
         }
         let mut web = Web::new(&cc.egui_ctx, settings.low_memory);
         web.set_blocking(settings.block_ads);
+        let extensions = std::fs::read_to_string(extensions_file()).map(|t| ext::from_text(&t));
+        if let Ok(list) = &extensions {
+            web.set_extensions(list.iter().map(|e| (e.id.clone(), e.on)).collect());
+        }
         Self {
             tabs,
             window_styled: false,
@@ -171,6 +182,9 @@ impl Aero {
             settings,
             settings_open: None,
             settings_used: false,
+            show_extensions: false,
+            extensions: extensions.unwrap_or_default(),
+            adding: None,
             choose_banner: false,
             dragging: false,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
@@ -206,13 +220,16 @@ impl Aero {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
-            Action::Settings => match self.settings_open {
-                Some(_) => self.close_settings(),
-                None => {
+            Action::Settings | Action::Extensions => {
+                let other = self.show_extensions != (action == Action::Extensions);
+                let was_open = self.settings_open.is_some();
+                self.close_settings();
+                if !was_open || other {
+                    self.show_extensions = action == Action::Extensions;
                     self.settings_open = Some(Instant::now());
                     self.settings_used = false;
                 }
-            },
+            }
             Action::Downloads => {
                 if let Some(bad) = self.downloads.iter().find(|d| d.done == Some(false)) {
                     let name = bad.file.file_name().unwrap_or_default().to_string_lossy();
@@ -373,7 +390,7 @@ impl Aero {
         }
     }
 
-    /// The settings, under the right end of the block or the page row while they're open.
+    /// The settings (or the extensions), under the right end of the block or the page row while they're open.
     fn show_settings(&mut self, ctx: &egui::Context) {
         let (Some(since), Some(window)) = (self.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
         let toolbar = if self.layout_page {
@@ -389,6 +406,16 @@ impl Aero {
         if since.elapsed() < Duration::from_millis(600) {
             ctx.request_repaint(); // its window isn't ready for the first frames
         }
+        if self.show_extensions {
+            let store = self.store();
+            let (click, focused) = chrome::extensions_panel(ctx, toolbar, work_area, &self.extensions, &store);
+            let closes = self.panel_left(ctx, since, focused);
+            return match click {
+                Some(click) => self.on_extension(ctx, click),
+                None if closes => self.close_settings(),
+                None => {}
+            };
+        }
         let before = self.settings.clone();
         let (click, focused) = chrome::settings_panel(ctx, toolbar, work_area, &mut self.settings, self.banner.as_ref().map(|b| b.1));
         if self.settings != before {
@@ -397,9 +424,7 @@ impl Aero {
         if self.settings.block_ads != before.block_ads {
             self.web.set_blocking(self.settings.block_ads);
         }
-        self.settings_used |= focused;
-        // Clicked on the page: it has the keyboard now, and the mouse isn't over Aero's row.
-        let on_page = self.layout_page && self.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
+        let closes = self.panel_left(ctx, since, focused);
         match click {
             Some(Setting::Choose) => {
                 self.choose_banner = true;
@@ -422,10 +447,96 @@ impl Aero {
                 self.close_settings();
                 platform::to_front(self.hwnd);
             }
-            // Gone once you go to another program.
-            None if since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.hwnd)) => self.close_settings(),
+            None if closes => self.close_settings(),
             None => {}
         }
+    }
+
+    /// Whether you went on to the page or another program, so the open panel should close.
+    fn panel_left(&mut self, ctx: &egui::Context, since: Instant, focused: bool) -> bool {
+        self.settings_used |= focused;
+        // Clicked on the page: it has the keyboard now, and the mouse isn't over Aero's row.
+        let on_page = self.layout_page && self.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
+        since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.hwnd))
+    }
+
+    /// The extension on the open store page, if you don't have it.
+    fn store(&self) -> Store {
+        if self.adding.is_some() {
+            return Store::Busy;
+        }
+        let Some(tab) = self.tabs.active() else { return Store::None };
+        match ext::store_id(&tab.url) {
+            Some(id) if self.extensions.iter().all(|e| e.id != id) => Store::Offer(store_name(&tab.title)),
+            _ => Store::None,
+        }
+    }
+
+    fn on_extension(&mut self, ctx: &egui::Context, click: ExtensionClick) {
+        ctx.request_repaint();
+        match click {
+            ExtensionClick::Add => {
+                let Some((id, name)) = self.tabs.active().and_then(|t| Some((ext::store_id(&t.url)?.to_owned(), store_name(&t.title)))) else { return };
+                let (send, got) = mpsc::channel();
+                self.adding = Some((id.clone(), name, got));
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = send.send(extensions::fetch(&id));
+                    ctx.request_repaint();
+                });
+            }
+            ExtensionClick::Find => {
+                self.close_settings();
+                let id = self.tabs.open(NEW_TAB_TITLE, "");
+                self.open(id, "https://chromewebstore.google.com/");
+            }
+            ExtensionClick::Open(i) => {
+                let e = self.extensions[i].clone();
+                self.close_settings();
+                let id = self.tabs.open(&e.name, "");
+                self.open(id, &format!("chrome-extension://{}/{}", e.id, e.page));
+            }
+            ExtensionClick::Switch(i) => {
+                self.extensions[i].on ^= true;
+                self.save_extensions();
+            }
+            ExtensionClick::Remove(i) => {
+                self.extensions.remove(i);
+                self.save_extensions();
+            }
+            ExtensionClick::Close => {
+                self.close_settings();
+                platform::to_front(self.hwnd);
+            }
+        }
+    }
+
+    /// A downloaded extension is only given to the engine once you've said yes to what it may do.
+    fn extension_arrived(&mut self) {
+        let Some(result) = self.adding.as_ref().and_then(|a| a.2.try_recv().ok()) else { return };
+        let Some((id, name, _)) = self.adding.take() else { return };
+        let ready = match result {
+            Ok(ready) => ready,
+            Err(why) => return platform::message(&format!("Add {name}"), why),
+        };
+        let may = if ready.every_site {
+            "It can see and change everything on every site you open, including what you type."
+        } else {
+            "It asks for access to some sites or browser features only."
+        };
+        if platform::ask(&format!("Add {name}?"), &format!("{may}\n\nOnly add extensions from makers you trust.")) {
+            self.extensions.push(Extension { id, on: true, page: ready.page, name });
+            self.save_extensions();
+        } else {
+            let _ = std::fs::remove_dir_all(extensions::folder(&id));
+        }
+    }
+
+    fn save_extensions(&mut self) {
+        if let Err(e) = blocker::write_atomic(&extensions_file(), ext::to_text(&self.extensions).as_bytes()) {
+            eprintln!("aero: couldn't save the extensions: {e}");
+        }
+        self.web.set_extensions(self.extensions.iter().map(|e| (e.id.clone(), e.on)).collect());
     }
 
     /// Lets you pick a picture for behind the block. Aero keeps its own copy.
@@ -444,6 +555,7 @@ impl Aero {
         self.banner = Some(texture);
         self.settings_open = Some(Instant::now()); // back to adjust it
         self.settings_used = false;
+        self.show_extensions = false;
     }
 
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
@@ -517,6 +629,14 @@ impl Aero {
             }
             WebEvent::LoginClose(tab) => {
                 self.offer.take_if(|o| o.tab == tab);
+            }
+            WebEvent::ExtensionFailed(id) => {
+                if let Some(i) = self.extensions.iter().position(|e| e.id == id) {
+                    let e = self.extensions.remove(i);
+                    self.save_extensions();
+                    let _ = std::fs::remove_dir_all(extensions::folder(&id));
+                    platform::message(&format!("Add {}", e.name), "Aero's engine can't run this extension, so it wasn't added.");
+                }
             }
             WebEvent::DownloadsLost => {
                 self.downloads.iter_mut().filter(|d| d.done.is_none()).for_each(|d| d.done = Some(false));
@@ -710,6 +830,15 @@ fn settings_file() -> std::path::PathBuf {
     web::data_dir().join("settings.txt")
 }
 
+fn extensions_file() -> std::path::PathBuf {
+    web::data_dir().join("extensions.txt")
+}
+
+/// "uBlock Origin Lite - Chrome Web Store" → "uBlock Origin Lite" (the store's name differs by language).
+fn store_name(title: &str) -> String {
+    title.rsplit_once(" - ").map_or(title, |parts| parts.0).chars().take(60).collect()
+}
+
 fn save_tabs(path: &std::path::Path, tabs: &TabStrip, saved: &mut String) -> std::io::Result<()> {
     let text = session::to_text(tabs);
     if text != *saved {
@@ -869,6 +998,7 @@ impl eframe::App for Aero {
         for event in self.web.events() {
             self.on_web_event(&ctx, event);
         }
+        self.extension_arrived();
         while let Ok(bytes) = self.avatar_got.1.try_recv() {
             self.avatar = avatar_texture(&ctx, &bytes);
         }

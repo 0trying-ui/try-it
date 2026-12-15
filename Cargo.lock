@@ -56,8 +56,10 @@ version = "0.1.0"
 dependencies = [
  "adblock",
  "aero-core",
+ "base64",
  "eframe",
  "embed-resource",
+ "serde_json",
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",

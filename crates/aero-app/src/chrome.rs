@@ -5,6 +5,7 @@
 
 use crate::theme::{self as t, rgb};
 use aero_core::address::{display_parts, keep_end};
+use aero_core::extensions::Extension;
 use aero_core::settings::{Settings, MAX_DIM, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{TabId, TabStrip};
@@ -21,6 +22,8 @@ pub enum Action {
     Close,
     /// Open Aero's settings, or close them.
     Settings,
+    /// Open the list of extensions, or close it.
+    Extensions,
     StartDrag,
     ActivateTab(TabId),
     CloseTab(TabId),
@@ -147,6 +150,7 @@ struct BlockGeo {
     login: Rect,
     marks: [Pos2; 2],
     settings: Pos2,
+    extensions: Pos2,
     text: Rect,
     tabs: Rect,
 }
@@ -158,9 +162,10 @@ fn block_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> BlockGeo {
     let login = Rect::from_min_size(Pos2::new(bar.left() + 16.0, bar.center().y - 13.0), login_size(ui, st));
     let marks: [Pos2; 2] = mark_centres(bar, 20.0);
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(settings.x - 20.0, bar.bottom()));
+    let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
+    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(extensions.x - 20.0, bar.bottom()));
     let tabs = Rect::from_min_max(strip.min + Vec2::new(8.0, 6.0), strip.max - Vec2::new(8.0, 8.0));
-    BlockGeo { bar, strip, login, marks, settings, text, tabs }
+    BlockGeo { bar, strip, login, marks, settings, extensions, text, tabs }
 }
 
 /// How wide the address pill is in `room`, the space between the log in button and the window
@@ -173,12 +178,13 @@ fn fit_row(room: f32, label: Option<f32>) -> (f32, Option<f32>) {
     (left(label.unwrap_or(0.0)).clamp(90.0, t::PILL_W), label)
 }
 
-/// Where the page row's parts go in `area`: log in · tabs · ‹ ⟳ · address · download · N blocked · settings − □ ×.
+/// Where the page row's parts go in `area`: log in · tabs · ‹ ⟳ · address · download · N blocked · extensions · settings · − □ ×.
 struct RowGeo {
     row: Rect,
     login: Rect,
     marks: [Pos2; 3],
     settings: Pos2,
+    extensions: Pos2,
     blocked: Option<Rect>,
     ring: Option<Rect>,
     pill: Rect,
@@ -193,7 +199,8 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     let login = Rect::from_min_size(Pos2::new(row.left() + 10.0, cy - 13.0), login_size(ui, st));
     let marks: [Pos2; 3] = mark_centres(row, 18.0);
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let buttons_left = settings.x - 7.0;
+    let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
+    let buttons_left = extensions.x - 7.0;
     let ring_w = if st.download.is_some() { 34.0 } else { 0.0 };
     let room = buttons_left - 22.0 - ring_w - (login.right() + 8.0);
     let label_w = st.blocked.as_ref().map(|label| ui.painter().layout_no_wrap(label.clone(), t::regular(12.0), st.palette.dim).size().x + 16.0);
@@ -209,7 +216,7 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     // However many tabs there are, some empty row stays to drag the window by (not in a tiny window).
     let spare = (back.left() - tabs_left - 2.0 * t::MIN_TAB_W - 44.0).clamp(0.0, 48.0);
     let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0 - spare).max(tabs_left), cy + 14.0));
-    RowGeo { row, login, marks, settings, blocked, ring, pill, back, reload, tabs }
+    RowGeo { row, login, marks, settings, extensions, blocked, ring, pill, back, reload, tabs }
 }
 
 fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
@@ -232,6 +239,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, st.search, out) {
         ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
+    extensions_button(ui, g.extensions, pal, out);
     settings_button(ui, g.settings, pal, out);
     window_buttons(ui, vec![(Action::Minimize, g.marks[0], 1.0), (Action::Close, g.marks[1], 1.0)], st, out);
     tab_strip(ui, g.strip, g.tabs, st, out);
@@ -267,6 +275,7 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
     reload_button(ui, g.reload, pal, out);
+    extensions_button(ui, g.extensions, pal, out);
     settings_button(ui, g.settings, pal, out);
     tabs_row(ui, g.tabs, g.row, st, out);
     loading_line(ui, g.row, st, 1.0);
@@ -320,6 +329,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ];
     window_buttons(ui, marks, st, out);
 
+    extensions_button(ui, b.extensions.lerp(r.extensions, p), pal, out);
     settings_button(ui, b.settings.lerp(r.settings, p), pal, out);
 
     let faded = ChromeState { palette: pal.faded(row_alpha), focus_input: false, ..st.clone() };
@@ -413,6 +423,24 @@ fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>
     }
 }
 
+/// A puzzle piece, the usual mark for extensions, in the same thin line.
+fn extensions_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>) {
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), Id::unique("extensions"), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Extensions");
+    let s = Stroke::new(1.2, if resp.hovered() { pal.text } else { pal.glyph });
+    // A square with a round knob on its top and right sides.
+    let knob = |middle: Vec2, from: f32| (0..=8).map(move |i| middle + Vec2::angled((from + i as f32 * 22.5).to_radians()) * 2.3);
+    let mut line = vec![Vec2::new(-6.0, 6.0), Vec2::new(-6.0, -3.5)];
+    line.extend(knob(Vec2::new(-1.25, -3.9), 180.0));
+    line.push(Vec2::new(3.5, -3.5));
+    line.extend(knob(Vec2::new(3.9, 1.25), 270.0));
+    line.push(Vec2::new(3.5, 6.0));
+    ui.painter().add(egui::Shape::closed_line(line.into_iter().map(|v| c + v).collect(), s));
+    if resp.clicked() {
+        out.push(Action::Extensions);
+    }
+}
+
 /// What was clicked in [`settings_panel`].
 pub enum Setting {
     Choose,
@@ -437,14 +465,13 @@ fn settings_rect(toolbar: Rect, work_area: Option<Rect>, mut size: Vec2) -> Rect
     Rect::from_min_size(Pos2::new(x, y), size)
 }
 
-/// Aero's settings, in a small window of their own under the block or the page row. Changes to `s` show at once.
-/// `picture` is the least darkening yours needs, if you have one.
-/// Returns what was clicked, and whether the panel has the keyboard.
-pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
-    let size = Vec2::new(SETTINGS_W, if picture.is_some() { 400.0 } else { 344.0 });
+/// A small window of Aero's own under the block or the page row, filled by `add`.
+/// Returns what `add` did, whether Esc was pressed, and whether the window has the keyboard.
+fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, height: f32, mut add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
+    let size = Vec2::new(SETTINGS_W, height);
     let rect = settings_rect(toolbar, work_area, size);
     let builder = egui::ViewportBuilder::default()
-        .with_title("Aero settings")
+        .with_title(title)
         .with_position(rect.min)
         .with_inner_size(rect.size())
         .with_decorations(false)
@@ -453,13 +480,10 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
         .with_resizable(false)
         .with_taskbar(false)
         .with_always_on_top();
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("settings"), builder, |ui, _| {
-        let (pal, least) = (t::Palette::on(rgb(t::BAR_FILL)), picture.unwrap_or(0.0));
-        let picture = picture.is_some();
-        s.dim = s.dim.max(least);
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(title), builder, |ui, _| {
+        let pal = t::Palette::on(rgb(t::BAR_FILL));
         ui.painter().rect(ui.max_rect().shrink(0.5), 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
-        let mut click = ui.input(|i| i.key_pressed(Key::Escape)).then_some(Setting::Close);
-        let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
+        let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
 
         let v = ui.visuals_mut();
         v.override_text_color = Some(pal.text);
@@ -474,57 +498,143 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
         }
         v.widgets.hovered.weak_bg_fill = pal.tile_active;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
+        let done = egui::ScrollArea::vertical().show(ui, |ui| {
+            let inside = egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.spacing_mut().button_padding = Vec2::new(12.0, 6.0);
                 ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(0.0);
-                let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
-                ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
-                        click = Some(Setting::Choose);
-                    }
-                    if picture && ui.button(text("Remove")).clicked() {
-                        click = Some(Setting::Remove);
-                    }
-                });
-                if picture {
-                    for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 20.0), Sense::hover());
-                            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, t::regular(13.0), pal.text);
-                            let slider = ui.add(egui::Slider::new(value, range).show_value(false));
-                            slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
-                        });
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Search with").font(t::semibold(13.5)));
-                ui.horizontal_wrapped(|ui| {
-                    for (i, (name, _)) in SEARCH.iter().enumerate() {
-                        let on = s.search == i;
-                        let label = text(name).color(if on { pal.row } else { pal.text });
-                        let b = ui.add(egui::Button::new(label).fill(if on { pal.text } else { pal.tile }));
-                        b.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
-                        if b.clicked() {
-                            s.search = i;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.checkbox(&mut s.restore, egui::RichText::new("Open last time's tabs at start").font(t::semibold(13.5)));
-                ui.checkbox(&mut s.block_ads, egui::RichText::new("Block ads and trackers").font(t::semibold(13.5)));
-                ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
-                ui.label(text("After restart, older tabs reload after 5 minutes away. Unsaved edits may be lost. Video and scrolling may be less smooth.").color(pal.dim));
-                ui.add_space(6.0);
-                if ui.button(text("Import passwords from Firefox…")).clicked() {
-                    click = Some(Setting::Import);
-                }
+                add(ui, &pal)
             });
+            inside.inner
         });
-        (click, focused)
+        (done.inner, esc, focused)
     })
+}
+
+/// Aero's settings. Changes to `s` show at once.
+/// `picture` is the least darkening yours needs, if you have one.
+/// Returns what was clicked, and whether the panel has the keyboard.
+pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
+    let height = if picture.is_some() { 400.0 } else { 344.0 };
+    let least = picture.unwrap_or(0.0);
+    let picture = picture.is_some();
+    s.dim = s.dim.max(least);
+    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, height, |ui, pal| {
+        let mut click = None;
+        let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+        ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
+                click = Some(Setting::Choose);
+            }
+            if picture && ui.button(text("Remove")).clicked() {
+                click = Some(Setting::Remove);
+            }
+        });
+        if picture {
+            for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 20.0), Sense::hover());
+                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, t::regular(13.0), pal.text);
+                    let slider = ui.add(egui::Slider::new(value, range).show_value(false));
+                    slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+                });
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Search with").font(t::semibold(13.5)));
+        ui.horizontal_wrapped(|ui| {
+            for (i, (name, _)) in SEARCH.iter().enumerate() {
+                let on = s.search == i;
+                let label = text(name).color(if on { pal.row } else { pal.text });
+                let b = ui.add(egui::Button::new(label).fill(if on { pal.text } else { pal.tile }));
+                b.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
+                if b.clicked() {
+                    s.search = i;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.checkbox(&mut s.restore, egui::RichText::new("Open last time's tabs at start").font(t::semibold(13.5)));
+        ui.checkbox(&mut s.block_ads, egui::RichText::new("Block ads and trackers").font(t::semibold(13.5)));
+        ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
+        ui.label(text("After restart, older tabs reload after 5 minutes away. Unsaved edits may be lost. Video and scrolling may be less smooth.").color(pal.dim));
+        ui.add_space(6.0);
+        if ui.button(text("Import passwords from Firefox…")).clicked() {
+            click = Some(Setting::Import);
+        }
+        click
+    });
+    (click.or(esc.then_some(Setting::Close)), focused)
+}
+
+/// What was clicked in [`extensions_panel`]; the numbers are places in the list.
+pub enum ExtensionClick {
+    /// Add the one whose store page is open.
+    Add,
+    /// Open the Chrome Web Store.
+    Find,
+    Switch(usize),
+    Open(usize),
+    Remove(usize),
+    Close,
+}
+
+/// The store page that's open, for [`extensions_panel`].
+pub enum Store {
+    None,
+    /// An extension you don't have yet: its name.
+    Offer(String),
+    Busy,
+}
+
+/// Your extensions, like [`settings_panel`].
+pub fn extensions_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, list: &[Extension], store: &Store) -> (Option<ExtensionClick>, bool) {
+    let height = 148.0 + 38.0 * list.len().min(8) as f32 + if matches!(store, Store::None) { 0.0 } else { 40.0 };
+    let (click, esc, focused) = panel(ctx, "Aero extensions", toolbar, work_area, height, |ui, pal| {
+        let mut click = None;
+        let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+        ui.label(egui::RichText::new("Extensions").font(t::semibold(13.5)));
+        match store {
+            Store::None => {}
+            Store::Busy => {
+                ui.add_enabled(false, egui::Button::new(text("Adding…")));
+            }
+            Store::Offer(name) => {
+                let add = egui::Button::new(text(&format!("Add {name}")).color(pal.row)).fill(pal.text).truncate();
+                if ui.add(add).clicked() {
+                    click = Some(ExtensionClick::Add);
+                }
+            }
+        }
+        for (i, e) in list.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(text("Remove")).clicked() {
+                        click = Some(ExtensionClick::Remove(i));
+                    }
+                    if !e.page.is_empty() && ui.add_enabled(e.on, egui::Button::new(text("Open"))).clicked() {
+                        click = Some(ExtensionClick::Open(i));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut on = e.on;
+                        let tick = ui.checkbox(&mut on, "");
+                        tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, e.on, &e.name));
+                        let name = ui.add(egui::Label::new(text(&e.name)).truncate().sense(Sense::click()));
+                        if tick.changed() || name.clicked() {
+                            click = Some(ExtensionClick::Switch(i));
+                        }
+                    });
+                });
+            });
+        }
+        if ui.button(text("Find extensions…")).clicked() {
+            click = Some(ExtensionClick::Find);
+        }
+        ui.label(text("Each one uses some memory. Open its page in the store, then add it here. Some only work in Chrome.").color(pal.dim));
+        click
+    });
+    (click.or(esc.then_some(ExtensionClick::Close)), focused)
 }
 
 /// What happened in [`login_list`].
@@ -1231,7 +1341,7 @@ mod tests {
         assert_eq!(fit_row(1200.0, Some(80.0)), (t::PILL_W, Some(80.0)));
         assert_eq!(fit_row(400.0, Some(80.0)), (182.0, None)); // the label goes before the address gets tiny
         // The smallest window, with a wide profile button and a download running.
-        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 36.0 - 34.0;
+        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 72.0 - 34.0;
         let (pill, label) = fit_row(smallest, Some(80.0));
         assert!(label.is_none() && pill + t::MIN_TAB_W + 34.0 + 44.0 + 30.0 <= smallest, "{pill}");
     }

@@ -259,6 +259,33 @@ fn dpapi(bytes: &[u8], lock: bool) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
+pub fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }.is_ok().then_some(out)
+}
+
+#[cfg(not(windows))]
+pub fn sha256(_bytes: &[u8]) -> Option<[u8; 32]> {
+    None
+}
+
+/// Unpacks a zip into a folder with Windows' own tar, which never writes outside that folder.
+#[cfg(windows)]
+pub fn unzip(zip: &std::path::Path, to: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
+    let mut tar = std::process::Command::new(std::path::Path::new(&root).join(r"System32\tar.exe"));
+    tar.arg("-xf").arg(zip).arg("-C").arg(to).creation_flags(0x0800_0000); // no console flashing up
+    tar.status().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+pub fn unzip(_zip: &std::path::Path, _to: &std::path::Path) -> bool {
+    false
+}
+
 /// Windows' "Open file" window, for one kind of file: its name ("Pictures") and endings ("*.png;*.jpg").
 #[cfg(windows)]
 pub fn pick_file(hwnd: isize, title: &str, kind: &str, endings: &str) -> Option<std::path::PathBuf> {
