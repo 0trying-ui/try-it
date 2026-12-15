@@ -981,6 +981,8 @@ impl eframe::App for Aero {
             self.window_styled = true;
             platform::style_window(frame, false);
             self.hwnd = platform::hwnd(frame);
+            #[cfg(windows)]
+            platform::MAIN_WINDOW.store(self.hwnd, std::sync::atomic::Ordering::Relaxed);
         }
         let ctx = ui.ctx().clone();
         if std::mem::take(&mut self.import) {
@@ -1071,11 +1073,23 @@ impl eframe::App for Aero {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.close_settings();
         self.save_session(true);
+        let_go();
     }
 
     /// Fully transparent: only the floating block (or the page window) is visible.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+#[cfg(windows)]
+static ONLY: std::sync::OnceLock<platform::OnlyAero> = std::sync::OnceLock::new();
+
+/// From here on another Aero may start.
+fn let_go() {
+    #[cfg(windows)]
+    if let Some(only) = ONLY.get() {
+        only.let_go();
     }
 }
 
@@ -1092,6 +1106,7 @@ fn install_crash_log() {
             f.write_all(entry.as_bytes())
         });
         default(info);
+        let_go(); // Aero can be opened again while the message is still up
         platform::message(
             "Aero closed because of a problem",
             &format!("Sorry. Your tabs are saved and will come back when you open Aero again.\n\nDetails: {}", log.display()),
@@ -1106,6 +1121,11 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     let demo = std::env::args().any(|a| a == "--demo");
+    #[cfg(windows)]
+    if !demo {
+        let Some(only) = platform::OnlyAero::claim(&web::data_dir()) else { return Ok(()) };
+        let _ = ONLY.set(only);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Aero")

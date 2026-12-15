@@ -78,6 +78,70 @@ pub fn is_foreground(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == hwnd
 }
 
+/// Two Aeros would overwrite each other's tabs, so only one runs per data folder. The first holds
+/// a named lock; a later one finds it taken, asks the first to show its window, and should close.
+#[cfg(windows)]
+pub struct OnlyAero(std::sync::atomic::AtomicPtr<std::ffi::c_void>);
+
+/// Aero's main window, for when a second Aero asks to see it.
+#[cfg(windows)]
+pub static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+impl OnlyAero {
+    /// `None`: there is one already.
+    pub fn claim(folder: &std::path::Path) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, IsIconic, ShowWindowAsync, ASFW_ANY, SW_RESTORE};
+        let id: String = sha256(folder.to_string_lossy().to_lowercase().as_bytes()).unwrap_or_default()[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let name = |what: &str| format!("Local\\Aero-{what}-{id}\0").encode_utf16().collect::<Vec<u16>>();
+        unsafe {
+            let lock = CreateMutexW(std::ptr::null(), 0, name("open").as_ptr());
+            let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+            let show = CreateEventW(std::ptr::null(), 0, 0, name("show").as_ptr());
+            if taken {
+                AllowSetForegroundWindow(ASFW_ANY); // Windows only lets the program you just started hand this on
+                SetEvent(show);
+                CloseHandle(show);
+                CloseHandle(lock);
+                return None;
+            }
+            let show = show as isize;
+            std::thread::spawn(move || {
+                while WaitForSingleObject(show as _, INFINITE) == WAIT_OBJECT_0 {
+                    let window = MAIN_WINDOW.load(Relaxed);
+                    if IsIconic(window as _) != 0 {
+                        ShowWindowAsync(window as _, SW_RESTORE);
+                    }
+                    to_front(window);
+                }
+            });
+            Some(Self(lock.into()))
+        }
+    }
+
+    /// Lets the next Aero start properly, once this one has saved its tabs.
+    pub fn let_go(&self) {
+        let lock = self.0.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
+        if !lock.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(lock) };
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_one_aero_per_folder() {
+    let folder = std::env::temp_dir().join(format!("aero-only-{}", std::process::id()));
+    let first = OnlyAero::claim(&folder).unwrap();
+    assert!(OnlyAero::claim(&folder).is_none() && OnlyAero::claim(&folder).is_none());
+    assert!(OnlyAero::claim(&folder.join("other")).is_some());
+    first.let_go();
+    assert!(OnlyAero::claim(&folder).is_some());
+}
+
 /// Brings Aero's main window back in front, after one of its small windows had the keyboard.
 #[cfg(windows)]
 pub fn to_front(hwnd: isize) {

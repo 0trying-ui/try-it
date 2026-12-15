@@ -91,6 +91,7 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Memory by part (15 Dec 2026, as Task Manager counts it): no page 71 MB; example.com 168; Wikipedia 286 = Aero 75, engine 45, graphics 58, the page itself 108. With "Use less memory" 242. Merging engine processes or dropping the spare one saved nothing.
 - Extensions (puzzle piece left of settings, on the block and the page row; `chrome::extensions_panel`): on an extension's Chrome Web Store page the list offers "Add …". Aero downloads and unpacks it, says in plain words whether it can see every site, and asks. On/off, Open (its popup or options page, in a tab), Remove. `give_extensions` in `web.rs` makes the engine match `extensions.txt`; the engine also lists its own built-in ones, which are left alone (no folder in `Extensions\`). Not yet: updates, popups that act on the current tab, per-extension buttons.
 - Memory (15 Dec 2026, later build): nothing open 66 MB, Wikipedia 266, with "Use less memory" 222. Allowing extensions costs nothing; a tiny one adds about 10–15 MB. **Low memory is the person's main goal**: measure before and after anything that could change it.
+- Only one Aero runs per data folder (`platform::OnlyAero`, a named lock): starting it again shows the open window, also when minimized. `--demo` is exempt, and a scratch `LOCALAPPDATA` has its own lock.
 - Back (a quiet grey ‹, dim when the page can't go back) and Reload (the person asked for it) left of the address pill.
 - The page window is dragged by the empty part of the row only, never by tabs or the address; some empty row is always kept. Tests in `chrome.rs` move a pretend mouse over the row (flicker, dragging).
 - A new page is drawn just below the window until it's ready, as hidden pages aren't drawn at all. Measured: first paint about 0.22 s after the request, scrolling 60 fps; the engine's own start takes about 1 s, once per run.
@@ -108,7 +109,7 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Passwords can only be added to `logins.dat` by importing again; no way yet to see, change or delete them in Aero.
 
 ## Not done yet (agreed plan, in order)
-1. The open points in `docs/audit-2026-12-15.md` (first: starting Aero twice loses tabs).
+1. The open points in `docs/audit-2026-12-15.md` (first: uninstalling while Aero is open).
    Then history, bookmarks, zoom, print, devtools.
 2. Extensions: the first version is in (see above). Left: updating them; Firefox add-ons through a best-effort compatibility layer.
 3. Private windows.
