@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #23262b; font: 600 26px Inter, "Segoe UI", sans-serif; color: #fff; width: 1960px; }
+  #sheet { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; padding: 40px; }
+  small { display: block; font-size: 18px; font-weight: 400; color: #b9bdc4; margin: 4px 0 14px; }
+  .box { width: 920px; height: 470px; border-radius: 10px; overflow: hidden; position: relative; }
+  .desk { position: absolute; width: 1673px; height: 909px; transform-origin: 0 0; background: linear-gradient(135deg, #5f7f9d, #31465c 60%, #26384b); }
+  .desk > * { position: absolute; }
+  .aero, .claude { top: 50px; height: 809px; border-radius: 14px; overflow: hidden; }
+  .shade { top: 50px; height: 809px; border-radius: 14px; box-shadow: 0 18px 50px #0006; }
+  .aero { left: 40px; width: 1030px; background: #fff; }
+  .claude { left: 1124px; width: 500px; background: #1a1a1a url(side.png) -1036px -55px no-repeat; }
+  .aero div { position: absolute; background: url(side.png) no-repeat; }
+  .l { left: 0; top: 0; width: 390px; height: 51px; }
+  .aero .p { left: 410px; top: 8px; width: 280px; height: 36px; border-radius: 12px; background: #ededed; color: #222; font: 500 16px/36px Inter, "Segoe UI"; text-align: center; }
+  .r { right: 0; top: 0; width: 321px; height: 51px; background-position: -1215px 0 !important; }
+  .page { left: 0; top: 51px; width: 1030px; height: 758px; background-position: 0 -51px !important; }
+  svg { left: 0; top: 0; width: 1673px; height: 909px; }
+  .icon { width: 34px; height: 34px; background: url(side.png) -1220px -9px no-repeat; mix-blend-mode: multiply; }
+  .in { position: absolute; width: 1536px; height: 864px; transform: scale(.599); transform-origin: 0 0; background: #e6e8ec; }
+  .in > * { position: absolute; background-image: url(side.png); background-repeat: no-repeat; }
+  .in .row { left: 0; top: 0; width: 1536px; height: 51px; mix-blend-mode: multiply; }
+  .in .page { left: 12px; top: 54px; width: 1008px; height: 798px; border-radius: 16px; background-position: -8px -51px !important; }
+  .in .c { left: 1044px; top: 54px; width: 480px; height: 798px; border-radius: 16px; background-color: #1a1a1a; background-position: -1046px -51px; }
+  .in svg { width: 1536px; height: 864px; background: none; }
+</style>
+<div id="sheet"></div>
+<script>
+  // A neck between x = a and x = b at height y: `wide` where it meets the windows, `thin` in the middle.
+  const neck = (y, wide, thin, fill = 'url(#g)', a = 1069, b = 1125) => {
+    const m = (a + b) / 2, k = (b - a) * .28;
+    return `<path d="M${a} ${y - wide} C${a + 1} ${y - wide * .45} ${m - k} ${y - thin} ${m} ${y - thin} S${b - 1} ${y - wide * .45} ${b} ${y - wide} V${y + wide} C${b - 1} ${y + wide * .45} ${m + k} ${y + thin} ${m} ${y + thin} S${a + 1} ${y + wide * .45} ${a} ${y + wide} Z" fill="${fill}"/>`;
+  };
+  const grad = (a = 1069, b = 1125) => `<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="${a}" x2="${b}"><stop offset=".08" stop-color="#fff"/><stop offset=".92" stop-color="#1a1a1a"/></linearGradient></defs>`;
+  const outside = ([name, what, draw, y = 454, icon]) => `<div>${name}<small>${what}</small><div class="box"><div class="desk" style="transform:scale(.85) translate(${-(1097 - 541)}px, ${-Math.max(0, y - 276)}px)">
+    <div class="shade" style="left:40px;width:1030px"></div><div class="shade" style="left:1124px;width:500px"></div>
+    <div class="aero"><div class="l"></div><div class="p">en.wikipedia.org</div><div class="r"></div><div class="page"></div></div><div class="claude"></div>
+    <svg>${grad()}${draw}</svg>${icon ? `<div class="icon" style="left:1080px;top:${y - 17}px"></div>` : ''}</div></div></div>`;
+  const inside = ([name, what, draw]) => `<div>${name}<small>${what}</small><div class="box" style="height:517px"><div class="in"><div class="row"></div><div class="page"></div><div class="c"></div><svg>${draw}</svg></div></div></div>`;
+  const ring = y => `<circle cx="1097" cy="${y}" r="29" fill="#fff"/>`;
+  sheet.innerHTML = [
+    ['2a · Slim', 'A thin neck, as if about to let go', neck(454, 70, 7)],
+    ['2b · Wide', 'A broad, calm bridge; the two look like one piece', neck(454, 210, 105)],
+    ['2c · Double', 'Two necks with an oval window of desktop between them', neck(340, 80, 26) + neck(568, 80, 26)],
+    ['2d · Drop', 'The circle caught inside the neck: press it to close Claude', neck(454, 120, 24) + ring(454), 454, true],
+    ['2e · From the top', 'The neck sits at the height of Claude\'s button, as if it flowed out of the row', neck(118, 66, 16), 118],
+    ['2f · Claude reaches out', 'No fading: Claude\'s own dark colour stretches over and holds on to Aero', `<path d="M1125 304 C1124 396 1112 432 1084 436 C1062 439 1060 426 1052 426 A28 28 0 0 0 1052 482 C1060 482 1062 469 1084 472 C1112 476 1124 512 1125 604 Z" fill="#1a1a1a"/>`],
+  ].map(outside).join('') + [
+    ['Two cards, A', 'Inside Aero: a wider gap, softer grey round both', ''],
+    ['Two cards, B', 'Inside Aero: the two cards joined by a liquid neck', grad(1020, 1044) + neck(453, 60, 16, 'url(#g)', 1019, 1045)],
+  ].map(inside).join('');
+</script>
