@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #23262b; font: 600 26px Inter, "Segoe UI", sans-serif; color: #fff; width: 1960px; }
+  .sheet { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; padding: 40px; }
+  small { display: block; font-size: 18px; font-weight: 400; color: #b9bdc4; margin: 4px 0 14px; }
+  .box { width: 920px; height: 500px; border-radius: 10px; overflow: hidden; }
+  /* A desktop of 1673x909 with Aero and, outside it, Claude; shown at 55 %. */
+  .desk { position: relative; width: 1673px; height: 909px; transform: scale(.55); transform-origin: 0 0; background: linear-gradient(135deg, #5f7f9d, #31465c 60%, #26384b); }
+  .desk > * { position: absolute; }
+  .aero, .claude { top: 50px; height: 809px; border-radius: 14px; overflow: hidden; box-shadow: 0 18px 50px #0006; }
+  .aero { left: 40px; width: 1030px; background: #fff; }
+  .claude { left: 1124px; width: 500px; background: #1a1a1a url(side.png) -1036px -55px no-repeat; }
+  .aero div { position: absolute; background: url(side.png) no-repeat; }
+  .l { left: 0; top: 0; width: 390px; height: 51px; }
+  .aero .p { left: 410px; top: 8px; width: 280px; height: 36px; border-radius: 12px; background: #ededed; color: #222; font: 500 16px/36px Inter, "Segoe UI"; text-align: center; }
+  .r { right: 0; top: 0; width: 321px; height: 51px; background-position: -1215px 0 !important; }
+  .page { left: 0; top: 51px; width: 1030px; height: 758px; background-position: 0 -51px !important; }
+  svg { left: 1040px; top: 0; width: 120px; height: 909px; overflow: visible; }
+  .icon { width: 34px; height: 34px; background: url(side.png) -1220px -9px no-repeat; }
+</style>
+<div class="sheet" id="sheet"></div>
+<script>
+  // In each drawing: Aero's right edge is x = 30, Claude's left edge x = 84, the middle of both y = 454.
+  const links = [
+    ['1 · Circle', 'A round button sits between them; press it to close Claude, hold it to move the two apart',
+      `<line x1="30" y1="454" x2="84" y2="454" stroke="#fff" stroke-width="3"/><circle cx="57" cy="454" r="31" fill="#fff" filter="drop-shadow(0 3px 8px #0006)"/>`, true],
+    ['2 · Liquid neck', 'The two windows flow into each other, like drops about to part',
+      `<defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#1a1a1a"/></linearGradient></defs><path d="M29 344 C31 422 45 430 57 430 C69 430 83 422 85 344 L85 564 C83 486 69 478 57 478 C45 478 31 486 29 564 Z" fill="url(#g)"/>`],
+    ['3 · Chain link', 'Two small rings hooked together, one on each window',
+      `<rect x="16" y="441" width="48" height="26" rx="13" fill="none" stroke="#fff" stroke-width="6"/><rect x="50" y="441" width="48" height="26" rx="13" fill="none" stroke="#0e0f11" stroke-width="6"/><path d="M50 444 H51 A13 10 0 0 1 64 454" fill="none" stroke="#fff" stroke-width="6"/>`],
+    ['4 · Thread', 'A fine line with a dot at each end; it bends when you move one window',
+      `<path d="M22 380 C62 380 52 528 92 528" fill="none" stroke="#fff" stroke-width="3"/><circle cx="22" cy="380" r="9" fill="#fff" stroke="#1a1a1a" stroke-width="3"/><circle cx="92" cy="528" r="9" fill="#fff" stroke="#1a1a1a" stroke-width="3"/>`],
+    ['5 · Two clips', 'Short bars at the top and bottom hold Claude on, like a hinge',
+      [190, 718].map(y => `<rect x="18" y="${y - 12}" width="78" height="24" rx="12" fill="#e9eaec" filter="drop-shadow(0 2px 5px #0007)"/><circle cx="30" cy="${y}" r="4" fill="#777"/><circle cx="84" cy="${y}" r="4" fill="#777"/>`).join('')],
+    ['6 · Magnet', 'Nothing between them: a small gap with a soft glow. They move as one, and snap together',
+      `<defs><linearGradient id="m" x2="0" y2="1"><stop offset="0" stop-color="#fff0"/><stop offset=".5" stop-color="#fffc"/><stop offset="1" stop-color="#fff0"/></linearGradient></defs><rect x="50" y="130" width="14" height="650" rx="7" fill="url(#m)" style="filter:blur(7px)"/>`],
+  ];
+  sheet.innerHTML = links.map(([name, what, draw, icon]) => `<div>${name}<small>${what}</small><div class="box"><div class="desk">
+    <div class="aero"><div class="l"></div><div class="p">en.wikipedia.org</div><div class="r"></div><div class="page"></div></div><div class="claude"></div>
+    <svg>${draw}</svg>${icon ? '<div class="icon" style="left:1080px;top:437px;mix-blend-mode:multiply"></div>' : ''}</div></div></div>`).join('');
+</script>

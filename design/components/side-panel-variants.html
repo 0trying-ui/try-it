@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #23262b; font: 600 26px Inter, "Segoe UI", sans-serif; color: #fff; width: 1960px; }
+  .sheet { display: grid; grid-template-columns: 1fr 1fr; gap: 44px 40px; padding: 40px; }
+  small { display: block; font-size: 18px; font-weight: 400; color: #b9bdc4; margin: 4px 0 14px; }
+  /* Each window is 1536x864, shown at 60 %. */
+  .box { width: 922px; height: 518px; border-radius: 10px; overflow: hidden; }
+  .win { position: relative; width: 1536px; height: 864px; transform: scale(.6); transform-origin: 0 0; background: #fff; }
+  .win div { position: absolute; background-image: url(side.png); background-repeat: no-repeat; }
+  .row { left: 0; top: 0; width: 1536px; height: 51px; }
+  .page { background-position: 0 -51px; }
+  .claude { background-position: -1036px -51px; background-color: #1a1a1a; }
+  .v1 .page { left: 0; top: 51px; width: 1030px; height: 813px; }
+  .v1 .claude { left: 1036px; top: 51px; width: 500px; height: 813px; }
+  .v2 .win, .v2 .row { background-color: #eceef1; }
+  .v2 .row { mix-blend-mode: multiply; }
+  .v2 .page { left: 12px; top: 54px; width: 1008px; height: 798px; border-radius: 16px; background-position: -8px -51px; box-shadow: 0 2px 14px #0002; }
+  .v2 .claude { left: 1034px; top: 54px; width: 490px; height: 798px; border-radius: 16px; box-shadow: 0 2px 14px #0003; background-position: -1041px -51px; }
+  .v3 .page { left: 0; top: 51px; width: 1030px; height: 813px; }
+  .v3 .blank { background: #fff; left: 1012px; top: 51px; width: 524px; height: 813px; }
+  .v3 .claude { left: 1022px; top: 63px; width: 500px; height: 787px; border-radius: 18px; box-shadow: 0 10px 34px #0005, 0 1px 4px #0004; background-position: -1036px -63px; }
+  .v4 .page { left: 0; top: 51px; width: 1030px; height: 813px; }
+  .v4 .claude { left: 1036px; top: 51px; width: 500px; height: 813px; }
+  .v4 .fade { background: linear-gradient(90deg, #1a1a1a00, #1a1a1a22 25%, #1a1a1a77 55%, #1a1a1acc 80%, #1a1a1a); left: 930px; top: 51px; width: 107px; height: 813px; }
+</style>
+<div class="sheet">
+  <div class="v1">1 · Line<small>How it is now: a thin line, nothing between</small><div class="box"><div class="win"><div class="row"></div><div class="page"></div><div class="claude"></div></div></div></div>
+  <div class="v2">2 · Two cards<small>Page and Claude both float, rounded, with a gap all round</small><div class="box"><div class="win"><div class="row"></div><div class="page"></div><div class="claude"></div></div></div></div>
+  <div class="v3">3 · Claude floats<small>The page stays full; only Claude is a rounded card with a soft shadow</small><div class="box"><div class="win"><div class="row"></div><div class="page"></div><div class="blank"></div><div class="claude"></div></div></div></div>
+  <div class="v4">4 · Soft fade<small>No gap: the page's edge melts into Claude's colour</small><div class="box"><div class="win"><div class="row"></div><div class="page"></div><div class="fade"></div><div class="claude"></div></div></div></div>
+</div>
