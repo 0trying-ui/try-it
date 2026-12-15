@@ -1191,6 +1191,17 @@ fn icon() -> egui::IconData {
 }
 
 impl eframe::App for Aero {
+    /// Also runs while everything is minimized, when `ui` doesn't. A minimized window's page is
+    /// hidden, so the engine lets go of the memory it only needs for showing it.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let windows: Vec<&Win> = std::iter::once(&self.win).chain(&self.others).collect();
+        for w in windows.iter().filter(|w| platform::is_minimized(w.hwnd)) {
+            let mine = |id| w.tabs.has(id) || (w.number == 0 && !windows.iter().any(|o| o.tabs.has(id)));
+            let active = w.tabs.active().map(|t| (t.id, t.url.as_str()));
+            self.web.layout(w.hwnd, &mine, active, PxRect { x: 0, y: 0, w: 0, h: 0 }, false);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.inbox = self.web.events();
@@ -1337,7 +1348,8 @@ impl Aero {
         let first = self.win.number == 0;
         let mine = |id| self.win.tabs.has(id) || (first && !self.others.iter().any(|w| w.tabs.has(id)));
         if self.win.hwnd != 0 {
-            self.web.layout(self.win.hwnd, &mine, active, page_rect_px(&ctx), page_open);
+            let minimized = platform::is_minimized(self.win.hwnd); // see `logic`
+            self.web.layout(self.win.hwnd, &mine, active, page_rect_px(&ctx), page_open && !minimized);
         }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         platform::resize_edges(self.win.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));

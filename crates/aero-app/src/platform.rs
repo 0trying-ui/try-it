@@ -136,6 +136,16 @@ pub fn is_showing(_hwnd: isize) -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn is_minimized(hwnd: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd as _) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_minimized(_hwnd: isize) -> bool {
+    false
+}
+
 /// Whether the main mouse button is held, whichever window has the mouse.
 #[cfg(windows)]
 pub fn mouse_held() -> bool {

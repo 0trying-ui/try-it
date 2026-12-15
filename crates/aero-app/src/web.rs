@@ -481,9 +481,10 @@ mod imp {
                 Ok(())
             }));
             let options = CoreWebView2EnvironmentOptions::default();
-            if self.low_memory {
-                unsafe { options.set_additional_browser_arguments("--disable-gpu".to_owned()) };
-            }
+            // The processor draws the pages' pictures and text, the graphics card only puts them on screen:
+            // 30–50 MB less, and scrolling is as smooth. See "Memory" in CLAUDE.md for the measurements.
+            let flags = if self.low_memory { "--disable-gpu --enable-low-end-device-mode" } else { "--disable-gpu-rasterization" };
+            unsafe { options.set_additional_browser_arguments(flags.to_owned()) };
             unsafe { options.set_are_browser_extensions_enabled(true) }; // costs no memory until one is added
             self.extensions_set = false;
             let options: ICoreWebView2EnvironmentOptions = options.into();
