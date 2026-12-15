@@ -52,7 +52,7 @@ pub fn html(problem: Problem, url: &str, token: &str) -> String {
     format!(
         r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <meta name="color-scheme" content="light dark"><style>
-:root{{--bg:#fafafa;--text:#1a1b1f;--dim:#5f6068;--line:#e2e2e6;--accent:#b4501e}}
+:root{{--bg:#fafafa;--text:#1a1b1f;--dim:#5f6068;--line:#e2e2e6}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#141518;--text:#f4f4f5;--dim:#9a9aa3;--line:#2c2d33}}}}
 *{{box-sizing:border-box}}
 html,body{{height:100%;margin:0}}
@@ -62,9 +62,9 @@ h1{{font:600 22px/1.3 "Segoe UI Variable Display","Segoe UI",system-ui,sans-seri
 p{{margin:0 0 6px;color:var(--dim)}}
 .url{{font-size:13px;overflow-wrap:anywhere;margin-bottom:28px}}
 .row{{display:flex;gap:16px;align-items:center;flex-wrap:wrap}}
-button{{font:inherit;font-weight:600;cursor:pointer;border-radius:8px;padding:9px 18px;border:0;background:var(--accent);color:#fff}}
+button{{font:inherit;font-weight:600;cursor:pointer;border-radius:8px;padding:9px 18px;border:0;background:var(--text);color:var(--bg)}}
 button.quiet{{background:none;color:var(--dim);font-weight:400;padding:9px 0;text-decoration:underline;text-underline-offset:3px}}
-button:hover{{filter:brightness(1.08)}} button.quiet:hover{{color:var(--text);filter:none}}
+button:hover{{opacity:.85}} button.quiet:hover{{color:var(--text);filter:none}}
 button:focus-visible{{outline:2px solid var(--text);outline-offset:3px}}
 </style></head><body><main>
 <h1>{title}</h1><p>{text}</p><p class="url">{address}</p>

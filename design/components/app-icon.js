@@ -1,47 +1,45 @@
-// Aero's app icon: a dark letter tile like the tabs' tiles, with the accent line along its
-// foot (the loading line). Writes crates/aero-app/assets/aero.ico (16–256 px, for the exe and
-// the Start menu) and aero-64.rgba (raw pixels, for the window icon), plus a preview PNG.
+// Aero's app icon, "Floating A" (picked by the person from logo-variants.png): a white A on
+// a dark tile, its crossbar floated off as a dot. White and black only, like the rest of Aero.
+// Writes crates/aero-app/assets/aero.ico (16–256 px, for the exe and the Start menu) and
+// aero-64.rgba (raw pixels, for the window icon), plus a preview PNG.
 // Usage (from design/): node components/app-icon.js
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
 
 const ASSETS = path.join(__dirname, '../../crates/aero-app/assets');
-const font = fs.readFileSync(path.join(ASSETS, 'fonts/Inter-SemiBold.otf')).toString('base64');
 const SIZES = [16, 20, 24, 32, 40, 48, 64, 256];
 
 (async () => {
   const browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
-  await page.setContent(`<style>@font-face{font-family:InterSB;src:url(data:font/otf;base64,${font})}</style><span style="font-family:InterSB">A</span>`);
-  await page.evaluate(() => document.fonts.ready);
   const out = await page.evaluate((sizes) => {
+    // Drawn on a 256 grid; the tile spans 8–248, or the whole square at small sizes.
     const draw = (n) => {
       const c = document.createElement('canvas');
       c.width = c.height = n;
       const g = c.getContext('2d');
-      const s = n / 256;
-      const r = 56 * s, m = n <= 24 ? 0 : 8 * s; // small sizes use the whole square
-      const w = n - 2 * m;
+      const small = n <= 24;
+      const k = small ? n / 240 : n / 256;
+      g.setTransform(k, 0, 0, k, small ? -8 * k : 0, small ? -8 * k : 0);
       g.beginPath();
-      g.roundRect(m, m, w, w, r);
+      g.roundRect(8, 8, 240, 240, 56);
       g.fillStyle = '#1A1B1F';
       g.fill();
       if (n >= 32) {
-        g.lineWidth = Math.max(1, 4 * s);
+        g.lineWidth = 4;
         g.strokeStyle = '#2C2D33';
         g.stroke();
       }
-      g.save();
-      g.clip();
-      g.fillStyle = '#E8743B';
-      g.fillRect(m, m + w - Math.max(2, 22 * s), w, Math.max(2, 22 * s));
-      g.restore();
-      g.fillStyle = '#F4F4F5';
-      g.font = `${Math.round(150 * s * (n <= 24 ? 1.12 : 1))}px InterSB`;
-      g.textAlign = 'center';
-      g.textBaseline = 'alphabetic';
-      g.fillText('A', n / 2, n / 2 + 50 * s * (n <= 24 ? 1.05 : 1));
+      g.strokeStyle = g.fillStyle = '#F4F4F5';
+      g.lineWidth = Math.max(26, 2.2 / k); // at least ~2 px so the A holds at 16 px
+      g.lineCap = g.lineJoin = 'round';
+      g.beginPath();
+      g.moveTo(70, 200); g.lineTo(128, 62); g.lineTo(186, 200);
+      g.stroke();
+      g.beginPath();
+      g.arc(128, 158, Math.max(17, 1.3 / k), 0, Math.PI * 2);
+      g.fill();
       return c;
     };
     const pngs = sizes.map((n) => draw(n).toDataURL('image/png').split(',')[1]);

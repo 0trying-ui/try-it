@@ -105,7 +105,7 @@ pub fn load_in_background(dir: PathBuf, send: impl Fn(Vec<u8>) + Send + 'static)
         }
         let mut fresh = false;
         for (file, url) in &stale {
-            fresh |= download(url, &dir.join(file));
+            fresh |= download(url, &dir.join(file), 10_000);
         }
         if saved.is_some() && !fresh {
             return; // offline: keep the saved engine
@@ -132,7 +132,8 @@ fn is_stale(file: &Path) -> bool {
 }
 
 /// curl.exe comes with Windows 10 and 11, so Aero needs no web library of its own for this.
-fn download(url: &str, to: &Path) -> bool {
+/// Files of `min_bytes` or less count as failed (an error page instead of the file).
+pub fn download(url: &str, to: &Path, min_bytes: u64) -> bool {
     let part = to.with_extension("part");
     // Windows' own copy, not whatever curl.exe sits next to Aero or on PATH.
     let curl = std::env::var_os("SystemRoot").map_or("curl.exe".into(), |root| Path::new(&root).join(r"System32\curl.exe"));
@@ -145,7 +146,7 @@ fn download(url: &str, to: &Path) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
     }
-    let ok = cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&part).is_ok_and(|m| m.len() > 10_000);
+    let ok = cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&part).is_ok_and(|m| m.len() > min_bytes);
     let ok = ok && fs::rename(&part, to).is_ok();
     let _ = fs::remove_file(&part);
     ok

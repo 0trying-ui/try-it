@@ -45,6 +45,8 @@ pub struct ChromeState<'a> {
     pub blocked: Option<String>,
     /// The loading line under the row: how far along (0–1) and how visible (0–1).
     pub loading: Option<(f32, f32)>,
+    /// Your Google picture, once signed in; it takes the "Log in" button's place.
+    pub avatar: Option<egui::TextureId>,
 }
 
 /// Lays out and paints everything inside `area` (the window's content rect).
@@ -81,10 +83,10 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ui.painter().rect_filled(bar, corner, rgb(t::BAR_FILL));
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, pal.line));
 
-    let login = login_button(ui, Pos2::new(bar.left() + 16.0, bar.center().y), &st.palette, out);
+    let login = login_button(ui, Pos2::new(bar.left() + 16.0, bar.center().y), st, out);
     let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(buttons.left() - 16.0, bar.bottom()));
     if text_input(ui, text, input, st.focus_input, 16.0, &st.palette, out) {
-        ui.painter().rect_stroke(bar, corner, Stroke::new(1.5, rgb(t::ACCENT)), StrokeKind::Inside);
+        ui.painter().rect_stroke(bar, corner, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
     window_buttons(ui, buttons, st, out);
     tab_strip(ui, strip, st.tabs, &st.palette, out);
@@ -105,7 +107,7 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     p.rect_filled(area, 0, pal.row); // also the page backdrop while it loads
     p.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, pal.line));
 
-    let login = login_button(ui, Pos2::new(row.left() + 10.0, row.center().y), pal, out);
+    let login = login_button(ui, Pos2::new(row.left() + 10.0, row.center().y), st, out);
     let buttons = button_row(row, 18.0, 3);
     let pill_right = match &st.blocked {
         Some(label) => blocked_label(ui, label, Pos2::new(buttons.left() - 16.0, row.center().y), pal, out) - 8.0,
@@ -123,7 +125,7 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     // A thin line along the bottom of the row while the page loads; it fills and fades when done.
     if let Some((done, alpha)) = st.loading {
         let line = Rect::from_min_size(row.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(row.width() * done, 2.0));
-        ui.painter().rect_filled(line, 0, rgb(t::ACCENT).gamma_multiply(alpha));
+        ui.painter().rect_filled(line, 0, pal.text.gamma_multiply(alpha));
     }
 }
 
@@ -177,14 +179,25 @@ fn button_row(bar: Rect, margin: f32, n: usize) -> Rect {
     Rect::from_min_size(Pos2::new(bar.right() - margin - w, bar.center().y - t::BTN_D / 2.0), Vec2::new(w, t::BTN_D))
 }
 
-/// Small white "Log in" pill with its left edge at `left_mid`. Returns its rect.
-fn login_button(ui: &mut Ui, left_mid: Pos2, pal: &t::Palette, out: &mut Vec<Action>) -> Rect {
-    let galley = ui.painter().layout_no_wrap("Log in".into(), t::semibold(12.5), pal.row);
-    let r = Rect::from_min_size(Pos2::new(left_mid.x, left_mid.y - 13.0), Vec2::new(galley.size().x + 24.0, 26.0));
-    let resp = ui.interact(r, Id::unique("login"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    let fill = if resp.hovered() { pal.text.gamma_multiply(0.85) } else { pal.text };
-    ui.painter().rect_filled(r, 13, fill);
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, pal.row);
+/// Your round Google picture, or a small white "Log in" pill before you sign in.
+/// Its left edge is at `left_mid`. Returns its rect.
+fn login_button(ui: &mut Ui, left_mid: Pos2, st: &ChromeState<'_>, out: &mut Vec<Action>) -> Rect {
+    let pal = &st.palette;
+    let resp = if let Some(pic) = st.avatar {
+        let r = Rect::from_min_size(Pos2::new(left_mid.x, left_mid.y - 13.0), Vec2::splat(26.0));
+        egui::Image::new((pic, r.size())).corner_radius(13).paint_at(ui, r);
+        ui.interact(r, Id::unique("login"), Sense::click()).on_hover_text("Google account")
+    } else {
+        let galley = ui.painter().layout_no_wrap("Log in".into(), t::semibold(12.5), pal.row);
+        let r = Rect::from_min_size(Pos2::new(left_mid.x, left_mid.y - 13.0), Vec2::new(galley.size().x + 24.0, 26.0));
+        let resp = ui.interact(r, Id::unique("login"), Sense::click());
+        let fill = if resp.hovered() { pal.text.gamma_multiply(0.85) } else { pal.text };
+        ui.painter().rect_filled(r, 13, fill);
+        ui.painter().galley(r.center() - galley.size() / 2.0, galley, pal.row);
+        resp
+    };
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let r = resp.rect;
     if resp.clicked() {
         out.push(Action::Login);
     }
@@ -201,6 +214,9 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
         .hint_text(egui::RichText::new("Search Google or type a URL").color(pal.dim))
         .align(Align2::LEFT_CENTER)
         .desired_width(r.width());
+    // Cursor and selection in the row's own ink: white on dark rows, black on light ones.
+    ui.visuals_mut().text_cursor.stroke.color = pal.text;
+    ui.visuals_mut().selection.bg_fill = pal.text.gamma_multiply(0.25);
     let resp = ui.put(r, edit);
     if focus {
         resp.request_focus();
@@ -228,7 +244,7 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
     if editing {
         let focused = text_input(ui, text_r, input, resp.clicked() || st.focus_input, 13.5, pal, out);
         if focused {
-            ui.painter().rect_stroke(r, 10, Stroke::new(1.5, rgb(t::ACCENT)), StrokeKind::Inside);
+            ui.painter().rect_stroke(r, 10, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
         } else if !resp.clicked() && !st.focus_input {
             editing = false; // clicked elsewhere or pressed Enter
         }

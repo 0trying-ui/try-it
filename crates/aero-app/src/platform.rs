@@ -105,6 +105,32 @@ pub fn message(title: &str, text: &str) {
     eprintln!("{title}: {text}");
 }
 
+/// Decodes a PNG, JPEG or WebP with Windows' own decoders into `size`×`size` RGBA pixels.
+#[cfg(windows)]
+pub fn decode_image(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // already done on the UI thread; harmless
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?.GetFrame(0).ok()?;
+        let scaled = wic.CreateBitmapScaler().ok()?;
+        scaled.Initialize(&frame, size, size, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let rgba = wic.CreateFormatConverter().ok()?;
+        rgba.Initialize(&scaled, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut px = vec![0; (size * size * 4) as usize];
+        rgba.CopyPixels(std::ptr::null(), size * 4, &mut px).ok()?;
+        Some(px)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn decode_image(_bytes: &[u8], _size: u32) -> Option<Vec<u8>> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn take_keyboard(_hwnd: isize) {}
 

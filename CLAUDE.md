@@ -25,7 +25,8 @@ Repo: `github.com/0trying-ui/try-it` (private, branch `main`).
 - **With a page open: "one row" layout** (variant 1 of 3, `design/components/clean-1-one-row.png`): one 40px dark strip with profile picture (or white "Log in" button), tabs, address pill (lock + site name only, centred; full address when clicked), then − □ ×. Page below. Window grows smoothly from the floating block to 80% of the screen, centred.
 - **Quieter look (Idea A, from Search + Helium's compact layout, `design/components/ideas-from-search-helium.png`):** thin 40px row, grey letter tiles (active a touch lighter), site name only in the pill. The "12 blocked" ad count from that mockup waits for the ad blocker.
 - **Tabs: "attached" style** (variant 4 of 5): the tab strip hangs from the bottom of the search bar as one block. Equal-width tabs, active tab lighter with ×, + button at the end.
-- Dark theme, font Inter (bundled, OFL licence), accent orange `#E8743B`.
+- Dark theme, font Inter (bundled, OFL licence). **No colour accent: white/black only** (the person removed the orange everywhere on 15 Dec 2026: focus ring, loading line, cursor, error-page buttons, icon).
+- **App icon: "Floating A"** (option 2 of `design/components/logo-variants.png`): white A on a dark tile, its crossbar floated off as a dot.
 - Mockups: `design/components/current-design.png` is the approved look. The other images there are the variants shown along the way.
 
 ## Code layout
@@ -40,7 +41,7 @@ Repo: `github.com/0trying-ui/try-it` (private, branch `main`).
 | `crates/aero-app/src/blocker.rs` | Ad/tracker/cookie-banner blocker (Brave's `adblock` crate). Lists downloaded with Windows' own curl into `%LOCALAPPDATA%\Aero\Filters`, refreshed every 4 days; per-site off switch |
 | `crates/aero-app/src/pages.rs` | Aero's own error pages: offline, site not answering, page crashed, unsafe certificate |
 | `crates/aero-app/src/install.rs` | Built-in installer/uninstaller (Windows) |
-| `crates/aero-app/assets/` | Inter fonts, app icon (`aero.ico` for the exe via `build.rs` + `embed-resource`; `aero-64.rgba` for the window). Icon made by `design/components/app-icon.js` |
+| `crates/aero-app/assets/` | Inter fonts, app icon (`aero.ico` for the exe via `build.rs` + `embed-resource`; `aero-64.rgba` for the window). Icon made by `design/components/app-icon.js` (Floating A) |
 | `design/` | Mockup images and the Node + Playwright scripts that render them (they use the installed Chrome: `channel: 'chrome'`). `aero-vs-chrome.png` = measured memory/disk comparison |
 | `.github/workflows/build.yml` | CI: Linux tests, and a Windows build that uploads `Aero.exe` and `AeroSetup.exe` as the artifact **Aero-windows-x64** |
 
@@ -63,13 +64,13 @@ Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped �
 
 **Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds a Start menu shortcut and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
 
-**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
+**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `account.img` (your Google picture), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
 Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window manager.
 
 ## What works now
 - Search bar: type and press Enter (Ctrl+L focuses it). Addresses open directly, anything else searches Google. The engine starts only once you begin typing (no engine running while idle). The window grows smoothly (0.28 s, ease-out, one `SetWindowPos` per frame) from the block to 80% of the screen (or back to where the page window last was, maximized if it was), and switches to the one-row layout.
 - **New tab shrinks to the block** (the person's choice): + or Ctrl+T with pages open shrinks the window back to the floating search block; Enter grows it again. Switching to a tab with a page grows it.
-- Pages are hidden until they have something to show (350 ms after content starts arriving, or once parsed), with the row colour behind, so no white flash. A thin orange loading line runs along the bottom of the row while a page loads, then fills and fades.
+- Pages are hidden until they have something to show (350 ms after content starts arriving, or once parsed), with the row colour behind, so no white flash. A thin loading line (the row's text colour) runs along the bottom of the row while a page loads, then fills and fades.
 - Adaptive row colour (from the Firefox add-on "Adaptive Tab Bar Color"): the injected page script reads the colour at the page's top edge (needs 5 of 7 sample points to agree) and posts it; the row eases to it over 0.25 s, per tab. Light rows get dark text.
 - Tabs animate: slide to new places, a new tab grows in, the active highlight slides (`TAB_SECS` 0.16 s).
 - Ad blocker: EasyList + EasyPrivacy + Fanboy cookie list. Network requests blocked (403), plus cosmetic hiding of leftover ad boxes and cookie banners. "N blocked" label in the row; click it to turn blocking off for that site ("Blocking off"), saved in `Filters\off-sites.txt`.
@@ -79,7 +80,7 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Links that open a new window (`target=_blank`, sign-in popups) open as Aero tabs; popups not started by a click are blocked (WebView2 has Edge's popup blocker off).
 - Sleeping tabs: hidden tabs ask for low memory; after 5 min hidden they're paused, after 30 min let go (reload when opened). Not while playing sound.
 - Remember tabs: open tabs come back on the next start (in the strip, not loaded until opened), with Aero starting as the block.
-- White "Log in" button: opens Google sign-in in a new tab. Password saving and autofill are on.
+- White "Log in" button: opens Google sign-in in a new tab. Once you're signed in it becomes your round Google picture: the page script reads it from Google's own top bar on google.com pages (messages accepted only from https google.com pages, picture only from `lh3.googleusercontent.com`), Aero downloads it with curl and decodes it with Windows' own image decoders (WIC), saved as `account.img`. Signing out on a Google page brings "Log in" back. Password saving and autofill are on.
 - See-through frameless window; drag by the search bar or empty tab-strip space. Window buttons: − and ×, plus □ with a page open. Many tabs scroll sideways with edge fades.
 - Measured on the person's PC (15 Dec 2026, private memory incl. helpers): Wikipedia 204 MB vs Chrome 227; Wikipedia+GitHub 252 vs 304; CNN 591 vs 1156 (36 blocked); disk 8 MB vs 527 MB. Aero's own process is ~63 MB with no page (mostly the graphics driver for the bar; the ad lists cost almost nothing).
 

@@ -18,7 +18,6 @@ pub const TAB_HOVER_FILL: u32 = 0x1D1E22;
 pub const TAB_TEXT: u32 = 0x8B8B94;
 pub const TAB_ACTIVE_TEXT: u32 = 0xF4F4F5;
 
-pub const ACCENT: u32 = 0xE8743B; // focus ring around the field you're typing in
 pub const PILL_FILL: u32 = 0x1F2025; // address pill in the one-row layout
 // Letter tiles: quiet greys, like Search; the active tab's tile is a touch lighter.
 pub const TILE_FILL: u32 = 0x2C2D33;

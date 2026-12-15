@@ -16,6 +16,7 @@ use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
 use chrome::{Action, ChromeState};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
 use std::collections::HashMap;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use web::{PxRect, Web, WebEvent};
 
@@ -40,6 +41,10 @@ struct Aero {
     remember: bool,
     saved: String,
     saved_at: Instant,
+    /// Your Google picture (see [`WebEvent::Account`]), its address, and downloads arriving.
+    avatar: Option<egui::TextureHandle>,
+    avatar_url: String,
+    avatar_got: (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
 }
 
 #[derive(Default)]
@@ -64,10 +69,6 @@ struct Grow {
 impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        cc.egui_ctx.all_styles_mut(|s| {
-            s.visuals.text_cursor.stroke.color = theme::rgb(theme::ACCENT);
-            s.visuals.selection.bg_fill = theme::rgb(theme::ACCENT).gamma_multiply(0.45);
-        });
         let mut tabs = TabStrip::new();
         if demo {
             // Same tabs as the design mockup; used for screenshots.
@@ -103,6 +104,9 @@ impl Aero {
             remember: !demo,
             saved: String::new(),
             saved_at: Instant::now(),
+            avatar: std::fs::read(avatar_file()).ok().and_then(|b| avatar_texture(&cc.egui_ctx, &b)),
+            avatar_url: String::new(),
+            avatar_got: mpsc::channel(),
         }
     }
 
@@ -184,6 +188,24 @@ impl Aero {
             WebEvent::Popup(popup, url) => {
                 let id = self.tabs.open(&address::display_parts(&url).0, &url);
                 self.web.adopt(popup, id);
+            }
+            WebEvent::Account(Some(url)) if url != self.avatar_url => {
+                self.avatar_url = url.clone();
+                let (send, ctx) = (self.avatar_got.0.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    if blocker::download(&url, &avatar_file(), 100) {
+                        if let Ok(bytes) = std::fs::read(avatar_file()) {
+                            let _ = send.send(bytes);
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+            WebEvent::Account(Some(_)) => {}
+            WebEvent::Account(None) => {
+                self.avatar = None;
+                self.avatar_url.clear();
+                let _ = std::fs::remove_file(avatar_file());
             }
             WebEvent::Leave(tab) => self.close_tab(ctx, tab),
             // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
@@ -311,6 +333,16 @@ fn session_file() -> std::path::PathBuf {
     web::data_dir().join("session.txt")
 }
 
+fn avatar_file() -> std::path::PathBuf {
+    web::data_dir().join("account.img")
+}
+
+/// 96 px: sharp at the 26 px button on screens zoomed up to 300%.
+fn avatar_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let px = platform::decode_image(bytes, 96)?;
+    Some(ctx.load_texture("avatar", egui::ColorImage::from_rgba_unmultiplied([96, 96], &px), egui::TextureOptions::LINEAR))
+}
+
 /// Where the page goes: everything under the top row, in physical pixels.
 fn page_rect_px(ctx: &egui::Context) -> PxRect {
     let ppp = ctx.pixels_per_point();
@@ -329,6 +361,9 @@ impl eframe::App for Aero {
         let ctx = ui.ctx().clone();
         for event in self.web.events() {
             self.on_web_event(&ctx, event);
+        }
+        while let Ok(bytes) = self.avatar_got.1.try_recv() {
+            self.avatar = avatar_texture(&ctx, &bytes);
         }
         self.update_layout(&ctx, frame);
 
@@ -349,6 +384,7 @@ impl eframe::App for Aero {
             palette: self.row_palette(&ctx),
             blocked,
             loading: self.loading_line(&ctx),
+            avatar: self.avatar.as_ref().map(|t| t.id()),
         };
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.tabs, &mut actions);

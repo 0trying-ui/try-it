@@ -21,6 +21,8 @@ pub enum WebEvent {
     /// A page opened a new window (a link with target=_blank, a sign-in popup): open it as a tab
     /// with [`Web::adopt`].
     Popup(PopupId, String),
+    /// Signed in to Google, with this picture (`None`: signed out).
+    Account(Option<String>),
     /// "Go back" on an Aero page in a tab that has nothing to go back to: close the tab.
     Leave(TabId),
     /// One of Aero's shortcuts, pressed while the page had the keyboard.
@@ -135,6 +137,17 @@ mod imp {
   addEventListener('load', sendColor);
   addEventListener('scroll', colorSoon, { passive: true });
   addEventListener('resize', colorSoon);
+
+  // On Google's own pages: your account picture from Google's top bar, or '' once signed out.
+  if (location.protocol === 'https:' && /(^|\.)google\.com$/.test(location.hostname)) {
+    let account = null;
+    const sendAccount = () => {
+      const pic = document.querySelector('a[href*="accounts.google.com/SignOutOptions"] img');
+      const v = pic ? pic.src : document.querySelector('a[href*="accounts.google.com/ServiceLogin"]') ? '' : null;
+      if (v !== null && v !== account) { account = v; post('account:' + v); }
+    };
+    addEventListener('load', () => [0, 1500, 5000].forEach(ms => setTimeout(sendAccount, ms)));
+  }
 
   const seenClasses = new Set(), seenIds = new Set();
   let newClasses = [], newIds = [], flushTimer = 0;
@@ -574,6 +587,18 @@ mod imp {
                 }
             } else if let Some(rest) = msg.strip_prefix("cosmetic:") {
                 self.hide_elements(tab, rest);
+            } else if let Some(pic) = msg.strip_prefix("account:") {
+                // Only Google's pages get this far (checked where messages arrive).
+                if pic.is_empty() {
+                    out.push(WebEvent::Account(None));
+                } else if pic.starts_with("https://lh3.googleusercontent.com/") && !pic.contains(|c: char| c.is_whitespace() || c == '"') {
+                    // Google picture addresses end in "=s32-c"-style size options: ask for 96 px.
+                    let base = match (pic.rfind('='), pic.rfind('/')) {
+                        (Some(eq), Some(slash)) if eq > slash => &pic[..eq],
+                        _ => pic,
+                    };
+                    out.push(WebEvent::Account(Some(format!("{base}=s96-c"))));
+                }
             } else if let Some(action) = msg.strip_prefix("page:").and_then(|m| m.strip_prefix(self.token.as_str())).and_then(|m| m.strip_prefix(':')) {
                 let Some((url, problem)) = self.views.get(&tab).and_then(|v| v.problem.clone()) else { return };
                 match action {
@@ -770,7 +795,15 @@ mod imp {
             if let Some(args) = args {
                 let mut p = PWSTR::null();
                 if args.TryGetWebMessageAsString(&mut p).is_ok() {
-                    s.note(Note::Message(tab, take_pwstr(p)));
+                    let msg = take_pwstr(p);
+                    let mut src = PWSTR::null();
+                    let _ = args.Source(&mut src);
+                    let src = take_pwstr(src);
+                    let host = display_parts(&src).0;
+                    let google = src.starts_with("https://") && (host == "google.com" || host.ends_with(".google.com"));
+                    if google || !msg.starts_with("account:") {
+                        s.note(Note::Message(tab, msg));
+                    }
                 }
             }
             Ok(())
