@@ -66,6 +66,22 @@ struct Grow {
     maximize: bool,
 }
 
+impl Grow {
+    /// 0 → 1. Growing: eased out, so Enter gets an answer at once. Shrinking: slower and eased
+    /// in and out, so the search bar's return can be followed.
+    fn progress(&self) -> f32 {
+        let secs = if self.to_page { theme::GROW_SECS } else { theme::SHRINK_SECS };
+        let t = (self.start.elapsed().as_secs_f32() / secs).min(1.0);
+        if self.to_page {
+            1.0 - (1.0 - t).powi(3)
+        } else if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (2.0 - 2.0 * t).powi(3) / 2.0
+        }
+    }
+}
+
 impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
@@ -246,12 +262,14 @@ impl Aero {
                 });
                 let to = if maximize { Rect::from_min_size(Pos2::ZERO, monitor) } else { to };
                 self.layout_page = true;
-                platform::style_window(frame, true);
                 Grow { start: Instant::now(), from, to, to_page: true, maximize }
             } else {
                 if self.grow.is_none() {
                     self.page_window = Some((outer, maximized));
                 }
+                // See-through from the start, so the corners show the desktop as the row turns
+                // into the block (the page style's shadow would outline the whole window).
+                platform::style_window(frame, false);
                 let to = Rect::from_min_size(
                     Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top().max(0.0) + 40.0),
                     Vec2::new(theme::WINDOW_W, theme::WINDOW_H),
@@ -263,23 +281,33 @@ impl Aero {
         }
 
         let Some(g) = &self.grow else { return };
-        let t = (g.start.elapsed().as_secs_f32() / theme::GROW_SECS).min(1.0);
-        let k = 1.0 - (1.0 - t).powi(3); // ease-out: fast start, gentle stop
+        let k = g.progress();
         let r = Rect::from_min_max(g.from.min.lerp(g.to.min, k), g.from.max.lerp(g.to.max, k));
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp).round() as i32;
         platform::set_window_rect(self.hwnd, px(r.min.x), px(r.min.y), px(r.width()), px(r.height()));
-        if t < 1.0 {
+        if k < 1.0 {
             ctx.request_repaint();
         } else {
-            if !g.to_page {
+            if g.to_page {
+                platform::style_window(frame, true);
+            } else {
                 self.layout_page = false;
-                platform::style_window(frame, false);
             }
             if g.maximize {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
             self.grow = None;
+        }
+    }
+
+    /// How far towards the page layout the chrome is drawn: 0 = the block, 1 = the page row.
+    fn page_amount(&self) -> f32 {
+        match &self.grow {
+            // Never quite 0 or 1 while moving, so every frame of it is drawn as the in-between.
+            Some(g) if g.to_page => g.progress().clamp(0.001, 0.999),
+            Some(g) => (1.0 - g.progress()).clamp(0.001, 0.999),
+            None => self.layout_page as u8 as f32,
         }
     }
 
@@ -378,7 +406,8 @@ impl eframe::App for Aero {
         let state = ChromeState {
             tabs: &self.tabs,
             window_focused: focused,
-            page_open: self.layout_page,
+            page: self.page_amount(),
+            growing: self.grow.as_ref().is_some_and(|g| g.to_page),
             focus_input: self.focus_input,
             can_go_back: page.is_some_and(|p| p.can_go_back),
             palette: self.row_palette(&ctx),
@@ -393,7 +422,10 @@ impl eframe::App for Aero {
         if self.focus_input {
             platform::take_keyboard(self.hwnd);
         }
-        self.focus_input = false;
+        // Kept while shrinking, so the search bar takes the cursor once it is back.
+        if self.grow.is_none() {
+            self.focus_input = false;
+        }
         for a in actions {
             self.apply(&ctx, a);
         }

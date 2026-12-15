@@ -1,6 +1,7 @@
 //! Draws Aero's chrome. With no page open: the floating block (search bar with the window
 //! buttons at its right end, tab strip attached under it). With a page open: one 40px row
-//! (log in, tabs, address, window buttons) above the page. Returns what the user did.
+//! (log in, tabs, address, window buttons) above the page. While the window grows or shrinks,
+//! one turns into the other (`morph`). Returns what the user did.
 
 use crate::theme::{self as t, rgb};
 use aero_core::address::display_parts;
@@ -30,11 +31,16 @@ pub enum Action {
     ToggleBlocking,
 }
 
+#[derive(Clone)]
 pub struct ChromeState<'a> {
     pub tabs: &'a TabStrip,
     pub window_focused: bool,
-    /// True once a web page is showing: the one-row layout is used and maximize is offered.
-    pub page_open: bool,
+    /// How far towards the page layout: 0 = the block, 1 = the one row above a page (maximize
+    /// offered), in between while the window grows or shrinks.
+    pub page: f32,
+    /// Growing towards the page (the search bar leaves fast) rather than shrinking back to the
+    /// block (it returns slowly, over most of the move).
+    pub growing: bool,
     /// Put the text cursor in the search bar / address pill this frame (Ctrl+L, new tab).
     pub focus_input: bool,
     /// The active tab's page has somewhere to go back to.
@@ -52,51 +58,94 @@ pub struct ChromeState<'a> {
 /// Lays out and paints everything inside `area` (the window's content rect).
 /// `input` is the text being typed in the search bar or address pill.
 pub fn show(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
-    if st.page_open {
+    if st.page >= 1.0 {
         page_row(ui, area, st, input, out);
-    } else {
+    } else if st.page <= 0.0 {
         block(ui, area, st, input, out);
+    } else {
+        morph(ui, area, st, input, out);
     }
 }
 
-fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
-    // The block keeps its designed width and sits centred at the top.
-    let left = area.center().x - t::BLOCK_W / 2.0;
-    let top = area.top() + t::PAD;
-    let pal = &st.palette;
-    let bar = Rect::from_min_size(Pos2::new(left, top), Vec2::new(t::BLOCK_W, t::BAR_H));
-    let buttons = button_row(bar, 20.0, 2);
-    let strip = Rect::from_min_size(bar.left_bottom(), Vec2::new(t::BLOCK_W, t::STRIP_H));
+const BAR_CORNERS: CornerRadius = CornerRadius { nw: t::RADIUS, ne: t::RADIUS, sw: 0, se: 0 };
 
-    // One soft shadow under the whole block.
-    ui.painter().add(
-        Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(90) }
-            .as_shape(bar.union(strip), t::RADIUS),
-    );
+/// Where the block's parts go in `area`: centred, `PAD` from the top when there's room for its
+/// shadow, flush in a window the block's own size (the first frame of growing).
+struct BlockGeo {
+    bar: Rect,
+    strip: Rect,
+    login: Rect,
+    marks: [Pos2; 2],
+    text: Rect,
+    tabs: Rect,
+}
+
+fn block_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> BlockGeo {
+    let top = area.top() + ((area.height() - t::BAR_H - t::STRIP_H) / 2.0).clamp(0.0, t::PAD);
+    let bar = Rect::from_min_size(Pos2::new(area.center().x - t::BLOCK_W / 2.0, top), Vec2::new(t::BLOCK_W, t::BAR_H));
+    let strip = Rect::from_min_size(bar.left_bottom(), Vec2::new(t::BLOCK_W, t::STRIP_H));
+    let login = Rect::from_min_size(Pos2::new(bar.left() + 16.0, bar.center().y - 13.0), login_size(ui, st));
+    let marks: [Pos2; 2] = mark_centres(bar, 20.0);
+    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(marks[0].x - t::BTN_D / 2.0 - 16.0, bar.bottom()));
+    let tabs = Rect::from_min_max(strip.min + Vec2::new(8.0, 6.0), strip.max - Vec2::new(8.0, 8.0));
+    BlockGeo { bar, strip, login, marks, text, tabs }
+}
+
+/// Where the page row's parts go in `area`: log in · tabs · ‹ · address · N blocked · − □ ×.
+struct RowGeo {
+    row: Rect,
+    login: Rect,
+    marks: [Pos2; 3],
+    blocked: Option<Rect>,
+    pill: Rect,
+    back: Rect,
+    tabs: Rect,
+}
+
+fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
+    let row = Rect::from_min_size(area.min, Vec2::new(area.width(), t::ROW_H));
+    let cy = row.center().y;
+    let login = Rect::from_min_size(Pos2::new(row.left() + 10.0, cy - 13.0), login_size(ui, st));
+    let marks: [Pos2; 3] = mark_centres(row, 18.0);
+    let buttons_left = marks[0].x - t::BTN_D / 2.0;
+    let blocked = st.blocked.as_ref().map(|label| {
+        let w = ui.painter().layout_no_wrap(label.clone(), t::regular(12.0), st.palette.dim).size().x + 16.0;
+        Rect::from_min_size(Pos2::new(buttons_left - 16.0 - w, cy - 13.0), Vec2::new(w, 26.0))
+    });
+    let pill_right = blocked.map_or(buttons_left - 22.0, |b| b.left() - 8.0);
+    let pill = Rect::from_min_size(Pos2::new(pill_right - t::PILL_W, cy - 15.0), Vec2::new(t::PILL_W, 30.0));
+    let back = Rect::from_center_size(Pos2::new(pill.left() - 20.0, cy), Vec2::splat(28.0));
+    let tabs_left = login.right() + 8.0;
+    let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0).max(tabs_left), cy + 14.0));
+    RowGeo { row, login, marks, blocked, pill, back, tabs }
+}
+
+fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
+    let pal = &st.palette;
+    let g = block_geo(ui, area, st);
+    shadow(ui, g.bar.union(g.strip), t::RADIUS, 1.0);
 
     // Bar first, so everything on it paints over it and wins clicks over its drag area.
-    let resp = ui.interact(bar, Id::unique("search-bar"), Sense::click_and_drag());
+    let resp = ui.interact(g.bar, Id::unique("search-bar"), Sense::click_and_drag());
     if resp.drag_started() {
         out.push(Action::StartDrag);
     }
-    let corner = CornerRadius { nw: t::RADIUS, ne: t::RADIUS, sw: 0, se: 0 };
-    ui.painter().rect_filled(bar, corner, rgb(t::BAR_FILL));
-    ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, pal.line));
+    ui.painter().rect_filled(g.bar, BAR_CORNERS, rgb(t::BAR_FILL));
+    ui.painter().line_segment([g.bar.left_bottom(), g.bar.right_bottom()], Stroke::new(1.0, pal.line));
 
-    let login = login_button(ui, Pos2::new(bar.left() + 16.0, bar.center().y), st, out);
-    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(buttons.left() - 16.0, bar.bottom()));
-    if text_input(ui, text, input, st.focus_input, 16.0, &st.palette, out) {
-        ui.painter().rect_stroke(bar, corner, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
+    login_button(ui, g.login, st, out);
+    if text_input(ui, g.text, input, st.focus_input, 16.0, pal, out) {
+        ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
-    window_buttons(ui, buttons, st, out);
-    tab_strip(ui, strip, st.tabs, &st.palette, out);
+    window_buttons(ui, vec![(Action::Minimize, g.marks[0], 1.0), (Action::Close, g.marks[1], 1.0)], st, out);
+    tab_strip(ui, g.strip, g.tabs, st.tabs, pal, out);
 }
 
 /// One row with a page open: log in · tabs · address · − □ ×.
 fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
     let pal = &st.palette;
-    let row = Rect::from_min_size(area.min, Vec2::new(area.width(), t::ROW_H));
-    let bg = ui.interact(row, Id::unique("page-row"), Sense::click_and_drag());
+    let g = row_geo(ui, area, st);
+    let bg = ui.interact(g.row, Id::unique("page-row"), Sense::click_and_drag());
     if bg.drag_started() {
         out.push(Action::StartDrag);
     }
@@ -105,35 +154,92 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     }
     let p = ui.painter();
     p.rect_filled(area, 0, pal.row); // also the page backdrop while it loads
-    p.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, pal.line));
+    p.line_segment([g.row.left_bottom(), g.row.right_bottom()], Stroke::new(1.0, pal.line));
 
-    let login = login_button(ui, Pos2::new(row.left() + 10.0, row.center().y), st, out);
-    let buttons = button_row(row, 18.0, 3);
-    let pill_right = match &st.blocked {
-        Some(label) => blocked_label(ui, label, Pos2::new(buttons.left() - 16.0, row.center().y), pal, out) - 8.0,
-        None => buttons.left() - 22.0,
-    };
-    let pill = Rect::from_min_size(Pos2::new(pill_right - t::PILL_W, row.center().y - 15.0), Vec2::new(t::PILL_W, 30.0));
-    address_pill(ui, pill, st, input, out);
-    window_buttons(ui, buttons, st, out);
-    let back = Rect::from_center_size(Pos2::new(pill.left() - 20.0, row.center().y), Vec2::splat(28.0));
-    back_button(ui, back, st.can_go_back, pal, out);
+    login_button(ui, g.login, st, out);
+    if let (Some(r), Some(label)) = (g.blocked, &st.blocked) {
+        blocked_label(ui, label, r, pal, out);
+    }
+    address_pill(ui, g.pill, st, input, out);
+    let marks = vec![(Action::Minimize, g.marks[0], 1.0), (Action::ToggleMaximize, g.marks[1], 1.0), (Action::Close, g.marks[2], 1.0)];
+    window_buttons(ui, marks, st, out);
+    back_button(ui, g.back, st.can_go_back, pal, out);
+    tabs_row(ui, g.tabs, g.row, st.tabs, pal, out);
+    loading_line(ui, g.row, st, 1.0);
+}
 
-    let tabs = Rect::from_min_max(Pos2::new(login.right() + 8.0, row.center().y - 14.0), Pos2::new(back.left() - 10.0, row.center().y + 14.0));
-    tabs_row(ui, tabs, row, st.tabs, pal, out);
+/// Between the block (`st.page` 0) and the page row (1), while the window grows or shrinks.
+/// Growing: the tab strip rises to become the row, the search bar slips down under it and is
+/// gone fast, then the row's own parts (address, back, □) fade in. Shrinking plays it backwards.
+fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
+    let (p, pal) = (st.page, &st.palette);
+    let (b, r) = (block_geo(ui, area, st), row_geo(ui, area, st));
+    let mix = |from: Rect, to: Rect| Rect::from_min_max(from.min.lerp(to.min, p), from.max.lerp(to.max, p));
+    let gone = (p / if st.growing { 0.4 } else { 0.7 }).min(1.0); // 0 = bar in place, 1 = under the tabs
+    let bar_alpha = 1.0 - gone * gone * (3.0 - 2.0 * gone); // smoothstep: no sudden start or stop
+    let row_alpha = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
+    let radius = (t::RADIUS as f32 * (1.0 - p)).round() as u8;
+    let painter = ui.painter().clone();
 
-    // A thin line along the bottom of the row while the page loads; it fills and fades when done.
-    if let Some((done, alpha)) = st.loading {
+    let shape = mix(b.bar.union(b.strip), area);
+    shadow(ui, shape, radius, 1.0 - p);
+    painter.rect_filled(shape, radius, pal.row);
+
+    // The search bar slides into the tab strip's place, behind it, as it fades; the strip
+    // rises to become the row and covers it.
+    let band = mix(b.strip, r.row);
+    let bar = Rect::from_min_max(b.bar.min.lerp(band.min, gone), b.bar.max.lerp(band.max, gone));
+    painter.rect_filled(bar, BAR_CORNERS, rgb(t::BAR_FILL).gamma_multiply(bar_alpha));
+    if bar_alpha > 0.0 {
+        // The real text box, faded, so nothing jumps when the block takes over. Text and
+        // outline come in later than the bar itself.
+        let text = b.text.translate(Vec2::new(0.0, bar.center().y - b.bar.center().y));
+        text_input(ui, text, input, st.focus_input, 16.0, &pal.faded(bar_alpha.powi(2)), out);
+    }
+    if st.focus_input {
+        painter.rect_stroke(bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph.gamma_multiply(bar_alpha.powi(3))), StrokeKind::Inside);
+    }
+    painter.rect_filled(band, CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }, pal.row);
+    painter.line_segment([band.left_top(), band.right_top()], Stroke::new(1.0, pal.line.gamma_multiply(1.0 - p)));
+    painter.line_segment([band.left_bottom(), band.right_bottom()], Stroke::new(1.0, pal.line.gamma_multiply(p)));
+    painter.rect_stroke(shape, radius, Stroke::new(1.0, pal.line.gamma_multiply(1.0 - p)), StrokeKind::Inside);
+
+    login_button(ui, mix(b.login, r.login), st, out);
+    let marks = vec![
+        (Action::Minimize, b.marks[0].lerp(r.marks[0], p), 1.0),
+        (Action::ToggleMaximize, b.marks[1].lerp(r.marks[1], p), row_alpha),
+        (Action::Close, b.marks[1].lerp(r.marks[2], p), 1.0),
+    ];
+    window_buttons(ui, marks, st, out);
+
+    let faded = ChromeState { palette: pal.faded(row_alpha), focus_input: false, ..st.clone() };
+    ui.data_mut(|d| d.insert_temp(Id::unique("address-editing"), false)); // the search bar has the text box
+    if let (Some(rect), Some(label)) = (r.blocked, &st.blocked) {
+        blocked_label(ui, label, rect, &faded.palette, out);
+    }
+    address_pill(ui, r.pill, &faded, &mut String::new(), out);
+    back_button(ui, r.back, st.can_go_back, &faded.palette, out);
+    tabs_row(ui, mix(b.tabs, r.tabs), band, st.tabs, pal, out);
+    loading_line(ui, band, st, row_alpha);
+}
+
+/// One soft shadow under the block.
+fn shadow(ui: &Ui, r: Rect, radius: u8, alpha: f32) {
+    let color = Color32::from_black_alpha((90.0 * alpha).round() as u8);
+    ui.painter().add(Shadow { offset: [0, 10], blur: 30, spread: 0, color }.as_shape(r, radius));
+}
+
+/// A thin line along the bottom of the row while the page loads; it fills and fades when done.
+fn loading_line(ui: &Ui, row: Rect, st: &ChromeState<'_>, alpha: f32) {
+    if let Some((done, a)) = st.loading {
         let line = Rect::from_min_size(row.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(row.width() * done, 2.0));
-        ui.painter().rect_filled(line, 0, pal.text.gamma_multiply(alpha));
+        ui.painter().rect_filled(line, 0, st.palette.text.gamma_multiply(a * alpha));
     }
 }
 
 /// Quiet text with how many ads and trackers were blocked; click to turn blocking off for
-/// the site (or on again). Its right edge is at `right_mid`; returns its left edge.
-fn blocked_label(ui: &mut Ui, label: &str, right_mid: Pos2, pal: &t::Palette, out: &mut Vec<Action>) -> f32 {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), t::regular(12.0), pal.dim);
-    let r = Rect::from_min_size(Pos2::new(right_mid.x - galley.size().x - 16.0, right_mid.y - 13.0), Vec2::new(galley.size().x + 16.0, 26.0));
+/// the site (or on again).
+fn blocked_label(ui: &mut Ui, label: &str, r: Rect, pal: &t::Palette, out: &mut Vec<Action>) {
     let resp = ui
         .interact(r, Id::unique("blocked"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -142,11 +248,10 @@ fn blocked_label(ui: &mut Ui, label: &str, right_mid: Pos2, pal: &t::Palette, ou
         ui.painter().rect_filled(r, 8, pal.hover);
     }
     let color = if resp.hovered() { pal.text } else { pal.dim };
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, color);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, t::regular(12.0), color);
     if resp.clicked() {
         out.push(Action::ToggleBlocking);
     }
-    r.left()
 }
 
 /// Quiet "‹": dim when there is nowhere to go back to, brighter when there is.
@@ -172,36 +277,37 @@ fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut 
     }
 }
 
-/// Where the window buttons go: `n` marks, right-aligned `margin` in from `bar`'s right edge.
-fn button_row(bar: Rect, margin: f32, n: usize) -> Rect {
-    let n = n as f32;
-    let w = n * t::BTN_D + (n - 1.0) * t::BTN_GAP;
-    Rect::from_min_size(Pos2::new(bar.right() - margin - w, bar.center().y - t::BTN_D / 2.0), Vec2::new(w, t::BTN_D))
+/// Centres of `N` window-button marks, right-aligned `margin` in from `bar`'s right edge.
+fn mark_centres<const N: usize>(bar: Rect, margin: f32) -> [Pos2; N] {
+    let w = N as f32 * t::BTN_D + (N as f32 - 1.0) * t::BTN_GAP;
+    let left = bar.right() - margin - w + t::BTN_D / 2.0;
+    std::array::from_fn(|i| Pos2::new(left + i as f32 * (t::BTN_D + t::BTN_GAP), bar.center().y))
+}
+
+fn login_size(ui: &Ui, st: &ChromeState<'_>) -> Vec2 {
+    if st.avatar.is_some() {
+        return Vec2::splat(26.0);
+    }
+    let galley = ui.painter().layout_no_wrap("Log in".into(), t::semibold(12.5), st.palette.row);
+    Vec2::new(galley.size().x + 24.0, 26.0)
 }
 
 /// Your round Google picture, or a small white "Log in" pill before you sign in.
-/// Its left edge is at `left_mid`. Returns its rect.
-fn login_button(ui: &mut Ui, left_mid: Pos2, st: &ChromeState<'_>, out: &mut Vec<Action>) -> Rect {
+fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     let pal = &st.palette;
+    let resp = ui.interact(r, Id::unique("login"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let resp = if let Some(pic) = st.avatar {
-        let r = Rect::from_min_size(Pos2::new(left_mid.x, left_mid.y - 13.0), Vec2::splat(26.0));
         egui::Image::new((pic, r.size())).corner_radius(13).paint_at(ui, r);
-        ui.interact(r, Id::unique("login"), Sense::click()).on_hover_text("Google account")
+        resp.on_hover_text("Google account")
     } else {
-        let galley = ui.painter().layout_no_wrap("Log in".into(), t::semibold(12.5), pal.row);
-        let r = Rect::from_min_size(Pos2::new(left_mid.x, left_mid.y - 13.0), Vec2::new(galley.size().x + 24.0, 26.0));
-        let resp = ui.interact(r, Id::unique("login"), Sense::click());
         let fill = if resp.hovered() { pal.text.gamma_multiply(0.85) } else { pal.text };
         ui.painter().rect_filled(r, 13, fill);
-        ui.painter().galley(r.center() - galley.size() / 2.0, galley, pal.row);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Log in", t::semibold(12.5), pal.row);
         resp
     };
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let r = resp.rect;
     if resp.clicked() {
         out.push(Action::Login);
     }
-    r
 }
 
 /// A frameless one-line text box. Enter sends `Action::Go`. Returns whether it has focus.
@@ -269,19 +375,16 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
     ui.data_mut(|d| d.insert_temp(editing_id, editing));
 }
 
-fn window_buttons(ui: &mut Ui, row: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
+/// Plain Windows-style marks: no circles, no hover highlight. Each comes with how visible it is.
+fn window_buttons(ui: &mut Ui, marks: Vec<(Action, Pos2, f32)>, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     let pal = &st.palette;
-    // Plain Windows-style marks: no circles, no hover highlight. Maximize only with a page open.
     let color = if st.window_focused { pal.glyph } else { pal.dim };
-    let s = Stroke::new(1.0, color);
     let r = t::BTN_D / 2.0;
-    let mut actions = vec![Action::Minimize];
-    if st.page_open {
-        actions.push(Action::ToggleMaximize);
-    }
-    actions.push(Action::Close);
-    for (i, action) in actions.into_iter().enumerate() {
-        let c = Pos2::new(row.left() + r + i as f32 * (t::BTN_D + t::BTN_GAP), row.center().y);
+    for (i, (action, c, alpha)) in marks.into_iter().enumerate() {
+        if alpha <= 0.0 {
+            continue;
+        }
+        let s = Stroke::new(1.0, color.gamma_multiply(alpha));
         // Hit area bigger than the mark, so it is easy to click.
         let hit = Rect::from_center_size(c, Vec2::splat(t::BTN_D + t::BTN_GAP));
         let resp = ui
@@ -306,7 +409,7 @@ fn window_buttons(ui: &mut Ui, row: Rect, st: &ChromeState<'_>, out: &mut Vec<Ac
     }
 }
 
-fn tab_strip(ui: &mut Ui, strip: Rect, tabs: &TabStrip, pal: &t::Palette, out: &mut Vec<Action>) {
+fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, tabs: &TabStrip, pal: &t::Palette, out: &mut Vec<Action>) {
     let corner = CornerRadius { nw: 0, ne: 0, sw: t::RADIUS, se: t::RADIUS };
     // Empty parts of the strip also move the window.
     let bg = ui.interact(strip, Id::unique("tab-strip"), Sense::click_and_drag());
@@ -321,8 +424,6 @@ fn tab_strip(ui: &mut Ui, strip: Rect, tabs: &TabStrip, pal: &t::Palette, out: &
     // Outline around bar + strip as one shape.
     let block = Rect::from_min_max(strip.min - Vec2::new(0.0, t::BAR_H), strip.max);
     ui.painter().rect_stroke(block, t::RADIUS, Stroke::new(1.0, pal.line), StrokeKind::Inside);
-
-    let inner = Rect::from_min_max(strip.min + Vec2::new(8.0, 6.0), strip.max - Vec2::new(8.0, 8.0));
     tabs_row(ui, inner, strip, tabs, pal, out);
 }
 

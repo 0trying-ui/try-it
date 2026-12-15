@@ -41,6 +41,7 @@ pub const PILL_W: f32 = 300.0;
 /// With a page open the window grows to this share of the screen, centred.
 pub const PAGE_SCREEN_SHARE: f32 = 0.8;
 pub const GROW_SECS: f32 = 0.28;
+pub const SHRINK_SECS: f32 = 0.42; // slower: the search bar comes back during it
 /// Tabs sliding to new places, growing in, and the active highlight moving.
 pub const TAB_SECS: f32 = 0.16;
 
@@ -97,6 +98,23 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The same colours, `a` of the way visible (0 = see-through).
+    pub fn faded(self, a: f32) -> Self {
+        let f = |c: Color32| c.gamma_multiply(a);
+        Palette {
+            row: f(self.row),
+            text: f(self.text),
+            dim: f(self.dim),
+            glyph: f(self.glyph),
+            line: f(self.line),
+            active: f(self.active),
+            hover: f(self.hover),
+            pill: f(self.pill),
+            tile: f(self.tile),
+            tile_active: f(self.tile_active),
+        }
+    }
+
     pub fn dark() -> Self {
         Palette {
             row: rgb(STRIP_FILL),
