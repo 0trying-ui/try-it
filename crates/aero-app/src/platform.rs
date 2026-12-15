@@ -6,16 +6,18 @@
 /// Page window (`page == true`): the window is opaque, so let Windows round its corners
 /// (this also rounds the page inside) and give it its normal shadow.
 #[cfg(windows)]
-pub fn style_window(frame: &eframe::Frame, page: bool) {
+pub fn style_window(frame: Option<&eframe::Frame>, hwnd: isize, page: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
     use winit::platform::windows::WindowExtWindows;
 
-    let Some(window) = frame.winit_window() else { return };
-    window.set_undecorated_shadow(page);
-    let hwnd = hwnd(frame) as windows_sys::Win32::Foundation::HWND;
+    let window = frame.and_then(|f| f.winit_window());
+    if let Some(window) = window {
+        window.set_undecorated_shadow(page);
+    }
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     if hwnd.is_null() {
         return;
     }
@@ -25,10 +27,29 @@ pub fn style_window(frame: &eframe::Frame, page: bool) {
     };
     set(DWMWA_WINDOW_CORNER_PREFERENCE, if page { DWMWCP_ROUND } else { DWMWCP_DONOTROUND } as u32);
     set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    if window.is_none() {
+        // Windows after the first are out of winit's reach, so their shadow is taken away in its stead.
+        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER};
+        unsafe {
+            SetWindowSubclass(hwnd, Some(shadowless), 1, page as usize);
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+}
+
+/// winit leaves Windows a sliver of frame to hang a shadow on. The block (`page` = 0) has none.
+#[cfg(windows)]
+unsafe extern "system" fn shadowless(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, _id: usize, page: usize) -> isize {
+    use windows_sys::Win32::UI::{Shell::DefSubclassProc, WindowsAndMessaging::WM_NCCALCSIZE};
+    if msg == WM_NCCALCSIZE && w != 0 && page == 0 {
+        return 0; // all of it is the window's inside
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
 #[cfg(not(windows))]
-pub fn style_window(_frame: &eframe::Frame, _page: bool) {}
+pub fn style_window(_frame: Option<&eframe::Frame>, _hwnd: isize, _page: bool) {}
 
 /// Aero's window handle, which pages are placed inside. 0 if unavailable.
 #[cfg(windows)]
@@ -77,6 +98,120 @@ pub fn work_area(_hwnd: isize, _pixels_per_point: f32) -> Option<eframe::egui::R
 pub fn is_foreground(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == hwnd
 }
+
+/// Aero's own window with this title. 0 if there's none.
+#[cfg(windows)]
+pub fn window_titled(title: &str) -> isize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};
+    unsafe extern "system" fn look(hwnd: HWND, find: LPARAM) -> i32 {
+        let find = unsafe { &mut *(find as *mut (Vec<u16>, isize)) };
+        let mut title = [0; 64];
+        let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) } as usize;
+        if title[..n] == find.0[..] {
+            find.1 = hwnd as isize;
+        }
+        (find.1 == 0) as i32 // go on until found
+    }
+    let mut find = (title.encode_utf16().collect::<Vec<u16>>(), 0);
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(look), &raw mut find as LPARAM) };
+    find.1
+}
+
+#[cfg(not(windows))]
+pub fn window_titled(_title: &str) -> isize {
+    0
+}
+
+/// Whether the window is on the screen, not minimized.
+#[cfg(windows)]
+pub fn is_showing(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    unsafe { IsWindowVisible(hwnd as _) != 0 && IsIconic(hwnd as _) == 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_showing(_hwnd: isize) -> bool {
+    false
+}
+
+/// Whether the main mouse button is held, whichever window has the mouse.
+#[cfg(windows)]
+pub fn mouse_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    unsafe { GetAsyncKeyState(if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON } as i32) < 0 }
+}
+
+#[cfg(not(windows))]
+pub fn mouse_held() -> bool {
+    false
+}
+
+/// Where the mouse is on the screen, in physical pixels.
+#[cfg(windows)]
+pub fn mouse() -> (i32, i32) {
+    let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+#[cfg(not(windows))]
+pub fn mouse() -> (i32, i32) {
+    (0, 0)
+}
+
+/// A window's place on the screen, in physical pixels: left, top, right, bottom.
+#[cfg(windows)]
+pub fn window_rect(hwnd: isize) -> [i32; 4] {
+    let mut r = windows_sys::Win32::Foundation::RECT::default();
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _, &mut r) };
+    [r.left, r.top, r.right, r.bottom]
+}
+
+#[cfg(not(windows))]
+pub fn window_rect(_hwnd: isize) -> [i32; 4] {
+    [0; 4]
+}
+
+/// Lets the held mouse carry `hwnd` along, as if by its title bar. The button was pressed in
+/// `from`, which is told it was let go, as it won't see that happen.
+#[cfg(windows)]
+pub fn carry(from: isize, hwnd: isize) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, HTCAPTION, WM_LBUTTONUP, WM_NCLBUTTONDOWN};
+    let (x, y) = mouse();
+    let at = ((y as u32) << 16 | (x as u32 & 0xffff)) as i32 as isize;
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(from as _, WM_LBUTTONUP, 0, -1); // nowhere: it must not click anything
+        PostMessageW(hwnd as _, WM_NCLBUTTONDOWN, HTCAPTION as usize, at);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn carry(_from: isize, _hwnd: isize) {}
+
+/// Puts `hwnd` exactly where `other` is, maximized if that is, and in front.
+#[cfg(windows)]
+pub fn take_place(hwnd: isize, other: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, ShowWindow, SW_MAXIMIZE, SW_RESTORE};
+    unsafe {
+        if IsIconic(hwnd as _) != 0 || IsZoomed(hwnd as _) != 0 {
+            ShowWindow(hwnd as _, SW_RESTORE);
+        }
+        let [l, t, r, b] = window_rect(other);
+        set_window_rect(hwnd, l, t, r - l, b - t);
+        if IsZoomed(other as _) != 0 {
+            ShowWindow(hwnd as _, SW_MAXIMIZE);
+        }
+    }
+    to_front(hwnd);
+}
+
+#[cfg(not(windows))]
+pub fn take_place(_hwnd: isize, _other: isize) {}
 
 /// Two Aeros would overwrite each other's tabs, so only one runs per data folder. The first holds
 /// a named lock; a later one finds it taken, asks the first to show its window, and should close.
@@ -175,22 +310,27 @@ pub fn set_window_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
 /// and hands its clicks to Aero's window as "resize from this side". `None` takes it away.
 #[cfg(windows)]
 pub fn resize_edges(hwnd: isize, edge: Option<i32>) {
-    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use windows_sys::core::w;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    thread_local!(static FRAME: Cell<(HWND, [i32; 3])> = const { Cell::new((std::ptr::null_mut(), [0; 3])) });
+    // For each of Aero's windows: its edges, and the size they were last made for.
+    thread_local!(static FRAMES: RefCell<HashMap<isize, (HWND, [i32; 3])>> = RefCell::default());
 
     if hwnd == 0 {
         return;
     }
-    let (mut frame, last) = FRAME.get();
+    let known = FRAMES.with_borrow(|f| f.get(&hwnd).copied());
+    let set = |frame, now| FRAMES.with_borrow_mut(|f| f.insert(hwnd, (frame, now)));
     unsafe {
+        // Windows may give a closed window's number to a new one, whose edges don't exist yet.
+        let (mut frame, last) = known.filter(|k| GetParent(k.0) as isize == hwnd).unwrap_or((std::ptr::null_mut(), [0; 3]));
         let Some(edge) = edge else {
             if !frame.is_null() && last != [0; 3] {
                 ShowWindow(frame, SW_HIDE);
-                FRAME.set((frame, [0; 3]));
+                set(frame, [0; 3]);
             }
             return;
         };
@@ -219,7 +359,7 @@ pub fn resize_edges(hwnd: isize, edge: Option<i32>) {
         if now != last || GetTopWindow(hwnd as _) != frame {
             SetWindowPos(frame, HWND_TOP, 0, 0, r.right, r.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        FRAME.set((frame, now));
+        set(frame, now);
     }
 }
 

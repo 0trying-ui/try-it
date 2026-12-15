@@ -25,47 +25,34 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use web::{Download, PxRect, Web, WebEvent};
 
+/// What's shared by all of Aero's windows, and the windows.
 struct Aero {
-    tabs: TabStrip,
-    /// OS window tweaks are applied once, on the first frame.
-    window_styled: bool,
-    /// Text typed in the search bar or address pill.
-    input: String,
-    focus_input: bool,
-    /// Finding in this tab's page: the selected match and how many. `input` holds the text.
-    find: Option<(TabId, i32, i32)>,
+    /// The window being drawn or acted on: the first one, except while another has its turn.
+    win: Win,
+    /// The other windows. While one of them has its turn, the first is here in its place.
+    others: Vec<Win>,
+    next_window: u64,
+    /// The window in front, or the last one that was: pages' news about no tab in particular goes there.
+    front: u64,
+    /// News from the pages, until the window it's for has its turn.
+    inbox: Vec<WebEvent>,
+    moves: Vec<Move>,
+    /// The tabs of a window closed moments ago, as saved text. Closing the windows one after the
+    /// other is how you quit, so they're kept with the last window's.
+    just_closed: Option<(Instant, String)>,
+    icon: std::sync::Arc<egui::IconData>,
     web: Web,
     sites: Sites,
     /// This round's downloads, kept until the ring is clicked after they end.
     downloads: Vec<Download>,
-    offer: Option<Offer>,
-    /// "Import from Firefox…" was picked; done next frame, once the list is gone.
-    import: bool,
     settings: Settings,
-    /// When the settings were opened, while they are.
-    settings_open: Option<Instant>,
-    /// The settings have had the keyboard since they were opened.
-    settings_used: bool,
-    /// What's open is the list of extensions, not the settings.
-    show_extensions: bool,
     extensions: Vec<Extension>,
     /// The extension being downloaded, its name, and where the result arrives.
     adding: Option<(String, String, mpsc::Receiver<Result<extensions::Ready, &'static str>>)>,
-    /// "Choose picture…" was clicked; done next frame, like `import`.
-    choose_banner: bool,
-    /// The window is being dragged; the page gets the keyboard back afterwards.
-    dragging: bool,
     /// Your own picture behind the block, and the least darkening it needs.
     banner: Option<(egui::TextureHandle, f32)>,
-    /// Aero's own window, which the pages are placed inside (Windows HWND; 0 elsewhere).
-    hwnd: isize,
-    /// Which layout is drawn: the one-row page layout, or the floating block.
-    layout_page: bool,
-    grow: Option<Grow>,
     /// What each tab's page last reported.
     pages: HashMap<TabId, PageInfo>,
-    /// Where the page window was before it last shrank to the block, and whether it was maximized.
-    page_window: Option<(Rect, bool)>,
     /// Tabs are remembered between runs (not with --demo).
     remember: bool,
     saved: String,
@@ -74,6 +61,84 @@ struct Aero {
     avatar: Option<egui::TextureHandle>,
     avatar_url: String,
     avatar_got: (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+}
+
+/// One of Aero's windows.
+struct Win {
+    /// 0 is the first window, which egui needs for as long as Aero runs.
+    number: u64,
+    /// Where it opens (points on the screen), for windows after the first.
+    place: Rect,
+    tabs: TabStrip,
+    /// OS window tweaks are applied once, on the first frame.
+    window_styled: bool,
+    /// Text typed in the search bar or address pill.
+    input: String,
+    focus_input: bool,
+    /// Finding in this tab's page: the selected match and how many. `input` holds the text.
+    find: Option<(TabId, i32, i32)>,
+    offer: Option<Offer>,
+    /// "Import from Firefox…" was picked; done next frame, once the list is gone.
+    import: bool,
+    /// When the settings were opened, while they are.
+    settings_open: Option<Instant>,
+    /// The settings have had the keyboard since they were opened.
+    settings_used: bool,
+    /// What's open is the list of extensions, not the settings.
+    show_extensions: bool,
+    /// "Choose picture…" was clicked; done next frame, like `import`.
+    choose_banner: bool,
+    /// The window is being dragged; the page gets the keyboard back afterwards.
+    dragging: bool,
+    /// It was made by dragging a tab out of this window (HWND), and goes on being dragged once it shows.
+    torn_from: Option<isize>,
+    /// Dragged by its only tab: dropped on another window, the tab goes into that one.
+    by_tab: bool,
+    closing: bool,
+    /// The window itself, which the pages are placed inside (Windows HWND; 0 elsewhere, or not yet).
+    hwnd: isize,
+    /// Which layout is drawn: the one-row page layout, or the floating block.
+    layout_page: bool,
+    grow: Option<Grow>,
+    /// Where the page window was before it last shrank to the block, and whether it was maximized.
+    page_window: Option<(Rect, bool)>,
+}
+
+impl Win {
+    fn new(number: u64, tabs: TabStrip, place: Rect) -> Self {
+        let page = number > 0 && tabs.active().is_some_and(|t| !t.url.is_empty());
+        Self {
+            number,
+            place,
+            layout_page: page,
+            tabs,
+            window_styled: false,
+            input: String::new(),
+            focus_input: !page,
+            find: None,
+            offer: None,
+            import: false,
+            settings_open: None,
+            settings_used: false,
+            show_extensions: false,
+            choose_banner: false,
+            dragging: false,
+            torn_from: None,
+            by_tab: false,
+            closing: false,
+            hwnd: 0,
+            grow: None,
+            page_window: None,
+        }
+    }
+}
+
+/// Changes to which windows there are, made once every window has had its turn.
+enum Move {
+    /// A new window with a new tab.
+    Open(Win),
+    /// Puts all tabs of one window (number) into another.
+    Join(u64, u64),
 }
 
 /// The saved names now listed under a login box.
@@ -169,30 +234,22 @@ impl Aero {
             web.set_extensions(list.iter().map(|e| (e.id.clone(), e.on)).collect());
         }
         Self {
-            tabs,
-            window_styled: false,
-            input: String::new(),
-            focus_input: true,
-            find: None,
+            win: Win::new(0, tabs, Rect::NOTHING),
+            others: Vec::new(),
+            next_window: 1,
+            front: 0,
+            inbox: Vec::new(),
+            moves: Vec::new(),
+            just_closed: None,
+            icon: std::sync::Arc::new(icon()),
             sites: if demo { Sites::default() } else { Sites::from_text(&std::fs::read_to_string(sites_file()).unwrap_or_default()) },
             downloads: Vec::new(),
-            offer: None,
-            import: false,
             web,
             settings,
-            settings_open: None,
-            settings_used: false,
-            show_extensions: false,
             extensions: extensions.unwrap_or_default(),
             adding: None,
-            choose_banner: false,
-            dragging: false,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
-            hwnd: 0,
-            layout_page: false,
-            grow: None,
             pages,
-            page_window: None,
             remember: !demo,
             saved,
             saved_at: Instant::now(),
@@ -203,8 +260,8 @@ impl Aero {
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
-        let active = self.tabs.active().map(|t| t.id);
-        self.offer = None;
+        let active = self.win.tabs.active().map(|t| t.id);
+        self.win.offer = None;
         // Going anywhere else ends finding.
         if matches!(action, Action::ActivateTab(_) | Action::CloseTab(_) | Action::NewTab | Action::ReopenTab | Action::FocusAddress | Action::Login) {
             self.stop_finding();
@@ -215,19 +272,29 @@ impl Aero {
                 let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
-            Action::Close => {
+            Action::Close if self.others.is_empty() => {
                 if self.may_quit() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
+            Action::Close => self.win.closing = true,
+            Action::NewWindow => {
+                let at = ctx.input(|i| i.viewport().outer_rect).map_or(Pos2::new(80.0, 80.0), |r| r.min + Vec2::splat(40.0));
+                self.open_window(TabStrip::new(), at, Vec2::new(theme::WINDOW_W, theme::WINDOW_H), None);
+            }
+            Action::TearTab(id) => self.tear(ctx, id),
+            Action::DragLastTab => {
+                platform::carry(self.win.hwnd, self.win.hwnd);
+                self.win.by_tab = true;
+            }
             Action::Settings | Action::Extensions => {
-                let other = self.show_extensions != (action == Action::Extensions);
-                let was_open = self.settings_open.is_some();
+                let other = self.win.show_extensions != (action == Action::Extensions);
+                let was_open = self.win.settings_open.is_some();
                 self.close_settings();
                 if !was_open || other {
-                    self.show_extensions = action == Action::Extensions;
-                    self.settings_open = Some(Instant::now());
-                    self.settings_used = false;
+                    self.win.show_extensions = action == Action::Extensions;
+                    self.win.settings_open = Some(Instant::now());
+                    self.win.settings_used = false;
                 }
             }
             Action::Downloads => {
@@ -241,39 +308,40 @@ impl Aero {
             }
             Action::StartDrag => {
                 // Ignored unless Aero's own window has the keyboard, which a page usually has.
-                platform::take_keyboard(self.hwnd);
+                platform::take_keyboard(self.win.hwnd);
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                self.dragging = true;
+                self.win.dragging = true;
             }
             Action::ActivateTab(id) => {
-                self.tabs.activate(id);
-                self.input.clear();
+                self.win.tabs.activate(id);
+                self.win.input.clear();
             }
             Action::CloseTab(id) => self.close_tab(ctx, id),
             Action::NewTab => {
-                self.tabs.open_new_tab();
-                self.input.clear();
-                self.focus_input = true;
+                self.win.tabs.open_new_tab();
+                self.win.input.clear();
+                self.win.focus_input = true;
             }
             Action::ReopenTab => {
-                if let Some(id) = self.tabs.reopen() {
-                    self.input.clear();
+                self.just_closed = None; // or it would be saved twice
+                if let Some(id) = self.win.tabs.reopen() {
+                    self.win.input.clear();
                     // Its page loads once the tab is shown, like a tab from last time.
-                    let png = self.tabs.active().and_then(|t| icon_file(&t.url)).and_then(|f| std::fs::read(f).ok());
+                    let png = self.win.tabs.active().and_then(|t| icon_file(&t.url)).and_then(|f| std::fs::read(f).ok());
                     self.pages.entry(id).or_default().icon = png.and_then(|p| icon_texture(ctx, &p));
                 }
             }
             Action::Find => {
-                if let (Some(tab), true) = (active, self.layout_page && self.grow.is_none()) {
-                    if self.find.is_none() {
-                        self.input.clear();
-                        self.find = Some((tab, 0, 0));
+                if let (Some(tab), true) = (active, self.win.layout_page && self.win.grow.is_none()) {
+                    if self.win.find.is_none() {
+                        self.win.input.clear();
+                        self.win.find = Some((tab, 0, 0));
                     }
-                    self.focus_input = true;
+                    self.win.focus_input = true;
                 }
             }
             Action::FindText(text) => active.into_iter().for_each(|t| {
-                self.find = Some((t, 0, 0));
+                self.win.find = Some((t, 0, 0));
                 self.web.find(t, &text);
             }),
             Action::FindNext(forward) => active.into_iter().for_each(|t| self.web.find_next(t, forward)),
@@ -281,12 +349,12 @@ impl Aero {
                 self.stop_finding();
                 active.into_iter().for_each(|t| self.web.focus(t));
             }
-            Action::FocusAddress => self.focus_input = true,
+            Action::FocusAddress => self.win.focus_input = true,
             Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
             Action::Forward => active.into_iter().for_each(|t| self.web.forward(t)),
             Action::Reload => active.into_iter().for_each(|t| self.web.reload(t)),
             Action::ToggleBlocking => {
-                if let Some(tab) = self.tabs.active() {
+                if let Some(tab) = self.win.tabs.active() {
                     let (id, url) = (tab.id, tab.url.clone());
                     self.web.toggle_blocking(id, &url);
                 }
@@ -299,17 +367,17 @@ impl Aero {
             // Signs you in to Google inside Aero, so Google sites know you.
             // shortcut: no Aero account yet; the profile picture comes with Aero's own sync accounts.
             Action::Login => {
-                let id = self.tabs.open(NEW_TAB_TITLE, "");
+                let id = self.win.tabs.open(NEW_TAB_TITLE, "");
                 self.open(id, "https://accounts.google.com/");
             }
         }
     }
 
     fn open(&mut self, tab: TabId, url: &str) {
-        self.tabs.set_url(tab, url);
-        self.tabs.set_title(tab, &address::display_parts(url).0); // until the page sends its title
-        self.input.clear();
-        self.web.navigate(self.hwnd, tab, url);
+        self.win.tabs.set_url(tab, url);
+        self.win.tabs.set_title(tab, &address::display_parts(url).0); // until the page sends its title
+        self.win.input.clear();
+        self.web.navigate(self.win.hwnd, tab, url);
     }
 
     fn ring(&self) -> Option<Ring> {
@@ -330,9 +398,9 @@ impl Aero {
     }
 
     fn stop_finding(&mut self) {
-        if let Some((tab, ..)) = self.find.take() {
+        if let Some((tab, ..)) = self.win.find.take() {
             self.web.find(tab, "");
-            self.input.clear();
+            self.win.input.clear();
         }
     }
 
@@ -344,7 +412,7 @@ impl Aero {
 
     /// The list of saved names under a login box, while it's open.
     fn show_offer(&mut self, ctx: &egui::Context) {
-        let Some(o) = &mut self.offer else { return };
+        let Some(o) = &mut self.win.offer else { return };
         let import = o.users.is_empty();
         let rows = if import { vec!["Import from Firefox…".to_owned()] } else { o.users.clone() };
         // Not at once, so a page can't slip the list under a click already on its way.
@@ -354,21 +422,21 @@ impl Aero {
             Pick::Row(row) => row,
             Pick::Wait(focused) => {
                 let moved = ctx.input(|i| i.viewport().outer_rect) != o.window;
-                if moved || (armed && !focused && !platform::is_foreground(self.hwnd)) {
-                    self.offer = None;
+                if moved || (armed && !focused && !platform::is_foreground(self.win.hwnd)) {
+                    self.win.offer = None;
                 }
                 return;
             }
             Pick::Close => {
-                self.offer = None;
-                platform::to_front(self.hwnd);
+                self.win.offer = None;
+                platform::to_front(self.win.hwnd);
                 return;
             }
         };
-        let Some(o) = self.offer.take() else { return };
-        platform::to_front(self.hwnd);
+        let Some(o) = self.win.offer.take() else { return };
+        platform::to_front(self.win.hwnd);
         if import {
-            self.import = true;
+            self.win.import = true;
             return ctx.request_repaint();
         }
         self.web.focus(o.tab);
@@ -379,7 +447,7 @@ impl Aero {
     }
 
     fn close_settings(&mut self) {
-        if self.settings_open.take().is_some() {
+        if self.win.settings_open.take().is_some() {
             self.save_settings();
         }
     }
@@ -392,8 +460,8 @@ impl Aero {
 
     /// The settings (or the extensions), under the right end of the block or the page row while they're open.
     fn show_settings(&mut self, ctx: &egui::Context) {
-        let (Some(since), Some(window)) = (self.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
-        let toolbar = if self.layout_page {
+        let (Some(since), Some(window)) = (self.win.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
+        let toolbar = if self.win.layout_page {
             Rect::from_min_max(window.min, Pos2::new(window.right() - 8.0, window.top() + theme::ROW_H))
         } else {
             Rect::from_min_size(
@@ -401,12 +469,12 @@ impl Aero {
                 Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H),
             )
         };
-        let work_area = platform::work_area(self.hwnd, ctx.pixels_per_point())
+        let work_area = platform::work_area(self.win.hwnd, ctx.pixels_per_point())
             .or_else(|| ctx.input(|i| i.viewport().monitor_size.map(|size| Rect::from_min_size(Pos2::ZERO, size))));
         if since.elapsed() < Duration::from_millis(600) {
             ctx.request_repaint(); // its window isn't ready for the first frames
         }
-        if self.show_extensions {
+        if self.win.show_extensions {
             let store = self.store();
             let (click, focused) = chrome::extensions_panel(ctx, toolbar, work_area, &self.extensions, &store);
             let closes = self.panel_left(ctx, since, focused);
@@ -427,7 +495,7 @@ impl Aero {
         let closes = self.panel_left(ctx, since, focused);
         match click {
             Some(Setting::Choose) => {
-                self.choose_banner = true;
+                self.win.choose_banner = true;
                 self.close_settings(); // it would lie on top of the window for picking a file
                 ctx.request_repaint();
             }
@@ -439,13 +507,13 @@ impl Aero {
                 }
             },
             Some(Setting::Import) => {
-                self.import = true;
+                self.win.import = true;
                 self.close_settings();
                 ctx.request_repaint();
             }
             Some(Setting::Close) => {
                 self.close_settings();
-                platform::to_front(self.hwnd);
+                platform::to_front(self.win.hwnd);
             }
             None if closes => self.close_settings(),
             None => {}
@@ -454,10 +522,10 @@ impl Aero {
 
     /// Whether you went on to the page or another program, so the open panel should close.
     fn panel_left(&mut self, ctx: &egui::Context, since: Instant, focused: bool) -> bool {
-        self.settings_used |= focused;
+        self.win.settings_used |= focused;
         // Clicked on the page: it has the keyboard now, and the mouse isn't over Aero's row.
-        let on_page = self.layout_page && self.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
-        since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.hwnd))
+        let on_page = self.win.layout_page && self.win.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
+        since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.win.hwnd))
     }
 
     /// The extension on the open store page, if you don't have it.
@@ -465,7 +533,7 @@ impl Aero {
         if self.adding.is_some() {
             return Store::Busy;
         }
-        let Some(tab) = self.tabs.active() else { return Store::None };
+        let Some(tab) = self.win.tabs.active() else { return Store::None };
         match ext::store_id(&tab.url) {
             Some(id) if self.extensions.iter().all(|e| e.id != id) => Store::Offer(store_name(&tab.title)),
             _ => Store::None,
@@ -476,7 +544,7 @@ impl Aero {
         ctx.request_repaint();
         match click {
             ExtensionClick::Add => {
-                let Some((id, name)) = self.tabs.active().and_then(|t| Some((ext::store_id(&t.url)?.to_owned(), store_name(&t.title)))) else { return };
+                let Some((id, name)) = self.win.tabs.active().and_then(|t| Some((ext::store_id(&t.url)?.to_owned(), store_name(&t.title)))) else { return };
                 let (send, got) = mpsc::channel();
                 self.adding = Some((id.clone(), name, got));
                 let ctx = ctx.clone();
@@ -487,13 +555,13 @@ impl Aero {
             }
             ExtensionClick::Find => {
                 self.close_settings();
-                let id = self.tabs.open(NEW_TAB_TITLE, "");
+                let id = self.win.tabs.open(NEW_TAB_TITLE, "");
                 self.open(id, "https://chromewebstore.google.com/");
             }
             ExtensionClick::Open(i) => {
                 let e = self.extensions[i].clone();
                 self.close_settings();
-                let id = self.tabs.open(&e.name, "");
+                let id = self.win.tabs.open(&e.name, "");
                 self.open(id, &format!("chrome-extension://{}/{}", e.id, e.page));
             }
             ExtensionClick::Switch(i) => {
@@ -506,7 +574,7 @@ impl Aero {
             }
             ExtensionClick::Close => {
                 self.close_settings();
-                platform::to_front(self.hwnd);
+                platform::to_front(self.win.hwnd);
             }
         }
     }
@@ -542,7 +610,7 @@ impl Aero {
     /// Lets you pick a picture for behind the block. Aero keeps its own copy.
     fn pick_banner(&mut self, ctx: &egui::Context) {
         const TITLE: &str = "Background picture";
-        let Some(file) = platform::pick_file(self.hwnd, TITLE, "Pictures", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif") else { return };
+        let Some(file) = platform::pick_file(self.win.hwnd, TITLE, "Pictures", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif") else { return };
         let Ok(bytes) = std::fs::read(&file) else {
             return platform::message(TITLE, "That picture couldn't be opened.");
         };
@@ -553,18 +621,20 @@ impl Aero {
             platform::message(TITLE, "The picture couldn't be saved, so it will be gone the next time you open Aero.");
         }
         self.banner = Some(texture);
-        self.settings_open = Some(Instant::now()); // back to adjust it
-        self.settings_used = false;
-        self.show_extensions = false;
+        self.win.settings_open = Some(Instant::now()); // back to adjust it
+        self.win.settings_used = false;
+        self.win.show_extensions = false;
     }
 
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
-        if self.tabs.len() == 1 && !self.may_quit() {
+        let quits = self.win.tabs.len() == 1 && self.others.is_empty();
+        if quits && !self.may_quit() {
             return;
         }
         self.web.close(id);
         self.pages.remove(&id);
-        if self.tabs.close(id) == CloseOutcome::LastTabClosed {
+        // A window left without tabs goes by itself, if it isn't the only one.
+        if self.win.tabs.close(id) == CloseOutcome::LastTabClosed && quits {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
@@ -572,12 +642,12 @@ impl Aero {
     fn on_web_event(&mut self, ctx: &egui::Context, event: WebEvent) {
         match event {
             WebEvent::Title(tab, title) if !title.trim().is_empty() => {
-                self.tabs.set_title(tab, &title);
+                self.win.tabs.set_title(tab, &title);
             }
             WebEvent::Title(..) => {}
             WebEvent::Address(tab, url) => {
-                self.offer.take_if(|o| o.tab == tab);
-                self.tabs.set_url(tab, &url);
+                self.win.offer.take_if(|o| o.tab == tab);
+                self.win.tabs.set_url(tab, &url);
             }
             WebEvent::History { tab, back } => self.pages.entry(tab).or_default().can_go_back = back,
             WebEvent::Visited(tab, url) => {
@@ -607,13 +677,13 @@ impl Aero {
                 let users: Vec<String> = logins::for_origin(&saved, &ask.origin).iter().map(|l| l.user.clone()).collect();
                 let (window, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
                 let page = page_rect_px(ctx);
-                self.offer = None;
+                self.win.offer = None;
                 if let (true, Some(inner)) = (!users.is_empty() || (none && ask.password), inner) {
                     let ppp = ctx.pixels_per_point();
                     let [x, y, w] = ask.place;
                     // Inside Aero's own window, wherever the page says the box is.
                     let (x, y) = (x.clamp(0.0, page.w as f32), y.clamp(0.0, page.h as f32));
-                    self.offer = Some(Offer {
+                    self.win.offer = Some(Offer {
                         tab,
                         origin: ask.origin,
                         users,
@@ -628,7 +698,7 @@ impl Aero {
                 }
             }
             WebEvent::LoginClose(tab) => {
-                self.offer.take_if(|o| o.tab == tab);
+                self.win.offer.take_if(|o| o.tab == tab);
             }
             WebEvent::ExtensionFailed(id) => {
                 if let Some(i) = self.extensions.iter().position(|e| e.id == id) {
@@ -642,12 +712,12 @@ impl Aero {
                 self.downloads.iter_mut().filter(|d| d.done.is_none()).for_each(|d| d.done = Some(false));
             }
             WebEvent::Found(tab, at, of) => {
-                if let Some(f) = self.find.as_mut().filter(|f| f.0 == tab) {
+                if let Some(f) = self.win.find.as_mut().filter(|f| f.0 == tab) {
                     *f = (tab, at, of);
                 }
             }
             WebEvent::Loading(tab, on) => {
-                if on && self.find.is_some_and(|f| f.0 == tab) {
+                if on && self.win.find.is_some_and(|f| f.0 == tab) {
                     self.stop_finding();
                 }
                 let page = self.pages.entry(tab).or_default();
@@ -658,7 +728,7 @@ impl Aero {
             WebEvent::Icon(tab, png) => {
                 let icon = icon_texture(ctx, &png);
                 // Kept per site, so tabs brought back next time show it before they load.
-                if let (Some(_), Some(file)) = (&icon, self.tabs.tabs().iter().find(|t| t.id == tab).and_then(|t| icon_file(&t.url))) {
+                if let (Some(_), Some(file)) = (&icon, self.win.tabs.tabs().iter().find(|t| t.id == tab).and_then(|t| icon_file(&t.url))) {
                     let _ = blocker::write_atomic(&file, &png);
                 }
                 self.pages.entry(tab).or_default().icon = icon;
@@ -667,7 +737,7 @@ impl Aero {
                 self.stop_finding();
                 // Its address shows once the site answers: until then the page that opened it can write
                 // whatever it likes there, and that mustn't pass for the site.
-                let id = self.tabs.open(&address::display_parts(&url).0, "about:blank");
+                let id = self.win.tabs.open(&address::display_parts(&url).0, "about:blank");
                 self.web.adopt(popup, id);
             }
             WebEvent::Account(Some(url)) if url != self.avatar_url => {
@@ -689,9 +759,9 @@ impl Aero {
                 let _ = std::fs::remove_file(avatar_file());
             }
             WebEvent::Leave(tab) => {
-                self.tabs.set_url(tab, ""); // nothing worth bringing back
-                if self.tabs.len() == 1 {
-                    self.tabs.open_new_tab();
+                self.win.tabs.set_url(tab, ""); // nothing worth bringing back
+                if self.win.tabs.len() == 1 {
+                    self.win.tabs.open_new_tab();
                 }
                 self.close_tab(ctx, tab);
             }
@@ -712,9 +782,9 @@ impl Aero {
 
     /// Grows into the page layout when the active tab has a page, and shrinks back to the
     /// search block for a new tab (or when no page is left).
-    fn update_layout(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let want_page = self.tabs.active().is_some_and(|t| !t.url.is_empty());
-        let heading_to = self.grow.as_ref().map_or(self.layout_page, |g| g.to_page);
+    fn update_layout(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        let want_page = self.win.tabs.active().is_some_and(|t| !t.url.is_empty());
+        let heading_to = self.win.grow.as_ref().map_or(self.win.layout_page, |g| g.to_page);
         if want_page != heading_to {
             let (outer, monitor, maximized) = ctx.input(|i| {
                 let v = i.viewport();
@@ -728,19 +798,19 @@ impl Aero {
                 let from = Rect::from_min_size(outer.min + Vec2::splat(theme::PAD), Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H));
                 // Back to where the page window was, or 80% of the screen the first time.
                 // shortcut: assumes the window is on the main monitor at (0, 0); multi-monitor later.
-                let (to, maximize) = self.page_window.unwrap_or_else(|| {
+                let (to, maximize) = self.win.page_window.unwrap_or_else(|| {
                     (Rect::from_center_size((monitor / 2.0).to_pos2(), monitor * theme::PAGE_SCREEN_SHARE), false)
                 });
                 let to = if maximize { Rect::from_min_size(Pos2::ZERO, monitor) } else { to };
-                self.layout_page = true;
+                self.win.layout_page = true;
                 Grow { start: Instant::now(), from, to, to_page: true, maximize }
             } else {
-                if self.grow.is_none() {
-                    self.page_window = Some((outer, maximized));
+                if self.win.grow.is_none() {
+                    self.win.page_window = Some((outer, maximized));
                 }
                 // See-through from the start, so the corners show the desktop as the row turns
                 // into the block (the page style's shadow would outline the whole window).
-                platform::style_window(frame, false);
+                platform::style_window(frame, self.win.hwnd, false);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::ZERO)); // the block is smaller
                 let to = Rect::from_min_size(
                     Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top().max(0.0) + 40.0),
@@ -748,59 +818,59 @@ impl Aero {
                 );
                 Grow { start: Instant::now(), from: outer, to, to_page: false, maximize: false }
             };
-            self.focus_input = !want_page;
-            self.grow = Some(grow);
+            self.win.focus_input = !want_page;
+            self.win.grow = Some(grow);
         }
 
-        let Some(g) = &self.grow else { return };
+        let Some(g) = &self.win.grow else { return };
         let k = g.progress();
         let r = Rect::from_min_max(g.from.min.lerp(g.to.min, k), g.from.max.lerp(g.to.max, k));
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp).round() as i32;
-        platform::set_window_rect(self.hwnd, px(r.min.x), px(r.min.y), px(r.width()), px(r.height()));
+        platform::set_window_rect(self.win.hwnd, px(r.min.x), px(r.min.y), px(r.width()), px(r.height()));
         if k < 1.0 {
             ctx.request_repaint();
         } else {
             if g.to_page {
-                platform::style_window(frame, true);
+                platform::style_window(frame, self.win.hwnd, true);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(theme::PAGE_MIN.into()));
             } else {
-                self.layout_page = false;
+                self.win.layout_page = false;
             }
             if g.maximize {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
-            self.grow = None;
+            self.win.grow = None;
         }
     }
 
     /// How far towards the page layout the chrome is drawn: 0 = the block, 1 = the page row.
     fn page_amount(&self) -> f32 {
-        match &self.grow {
+        match &self.win.grow {
             // Never quite 0 or 1 while moving, so every frame of it is drawn as the in-between.
             Some(g) if g.to_page => g.progress().clamp(0.001, 0.999),
             Some(g) => (1.0 - g.progress()).clamp(0.001, 0.999),
-            None => self.layout_page as u8 as f32,
+            None => self.win.layout_page as u8 as f32,
         }
     }
 
     /// Row colours: the active page's top-edge colour, eased in, or dark.
     fn row_palette(&self, ctx: &egui::Context) -> theme::Palette {
-        let showing = self.layout_page && self.grow.is_none();
-        let page = self.tabs.active().and_then(|t| self.pages.get(&t.id)).and_then(|p| p.color);
+        let showing = self.win.layout_page && self.win.grow.is_none();
+        let page = self.win.tabs.active().and_then(|t| self.pages.get(&t.id)).and_then(|p| p.color);
         let dark = theme::rgb(theme::STRIP_FILL);
         let target = page.filter(|_| showing).unwrap_or([dark.r(), dark.g(), dark.b()]);
         let c: Vec<u8> = (0..3)
-            .map(|i| ctx.animate_value_with_time(egui::Id::unique(("row-color", i)), target[i] as f32, 0.25).round() as u8)
+            .map(|i| ctx.animate_value_with_time(chrome::uid(("row-color", i)), target[i] as f32, 0.25).round() as u8)
             .collect();
         theme::Palette::on(egui::Color32::from_rgb(c[0], c[1], c[2]))
     }
 
     /// The loading line: creeps towards the end while loading, then fills and fades out.
     fn loading_line(&self, ctx: &egui::Context) -> Option<(f32, f32)> {
-        let tab = self.tabs.active()?.id;
+        let tab = self.win.tabs.active()?.id;
         let since = self.pages.get(&tab).and_then(|p| p.loading);
-        let alpha = ctx.animate_bool_with_time(egui::Id::unique(("loading", tab)), since.is_some(), 0.3);
+        let alpha = ctx.animate_bool_with_time(chrome::uid(("loading", tab)), since.is_some(), 0.3);
         if alpha <= 0.0 {
             return None;
         }
@@ -814,13 +884,150 @@ impl Aero {
         Some((done, alpha))
     }
 
+    /// The window that has its turn, then the others.
+    fn windows(&self) -> impl Iterator<Item = &Win> {
+        std::iter::once(&self.win).chain(&self.others)
+    }
+
+    fn open_window(&mut self, tabs: TabStrip, at: Pos2, size: Vec2, torn_from: Option<isize>) {
+        let win = Win { torn_from, ..Win::new(self.next_window, tabs, Rect::from_min_size(at, size)) };
+        self.next_window += 1;
+        self.moves.push(Move::Open(win));
+    }
+
+    /// Gives a tab that was dragged out of the row a window of its own, under the mouse.
+    fn tear(&mut self, ctx: &egui::Context, id: TabId) {
+        self.stop_finding();
+        let Some(tab) = self.win.tabs.take(id) else { return };
+        // The window stays a page window if it can, rather than shrink to the block for an empty tab.
+        if self.win.layout_page && self.win.tabs.active().is_some_and(|t| t.url.is_empty()) {
+            if let Some(page) = self.win.tabs.tabs().iter().rfind(|t| !t.url.is_empty()).map(|t| t.id) {
+                self.win.tabs.activate(page);
+            }
+        }
+        let (inner, monitor, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.monitor_size.unwrap_or(Vec2::new(1920.0, 1080.0)), v.maximized.unwrap_or(false))
+        });
+        let size = match inner {
+            _ if tab.url.is_empty() => Vec2::new(theme::WINDOW_W, theme::WINDOW_H),
+            Some(r) if self.win.layout_page && !maximized => r.size(),
+            _ => monitor * theme::PAGE_SCREEN_SHARE,
+        };
+        let at = self.mouse(ctx) - grip(!tab.url.is_empty());
+        self.open_window(TabStrip::with(tab), at, size, Some(self.win.hwnd));
+    }
+
+    /// The mouse on the screen, in points.
+    fn mouse(&self, ctx: &egui::Context) -> Pos2 {
+        let (x, y) = platform::mouse();
+        Pos2::new(x as f32, y as f32) / ctx.pixels_per_point()
+    }
+
+    /// Goes on dragging a window made from a tab, and puts a window dropped on another into that one.
+    fn follow_drag(&mut self, ctx: &egui::Context) {
+        if let Some(from) = self.win.torn_from {
+            if !platform::is_showing(self.win.hwnd) {
+                return ctx.request_repaint(); // it only shows after its first frame
+            }
+            self.win.torn_from = None;
+            if platform::mouse_held() {
+                // The mouse went on while the window was made.
+                let at = (self.mouse(ctx) - grip(self.win.layout_page)) * ctx.pixels_per_point();
+                let [l, t, r, b] = platform::window_rect(self.win.hwnd);
+                platform::set_window_rect(self.win.hwnd, at.x as i32, at.y as i32, r - l, b - t);
+                platform::carry(from, self.win.hwnd);
+                self.win.by_tab = true;
+            }
+        }
+        if !self.win.by_tab {
+            return;
+        }
+        if platform::mouse_held() {
+            return ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.win.by_tab = false;
+        let (x, y) = platform::mouse();
+        let row = |w: &Win| {
+            let [l, t, r, b] = platform::window_rect(w.hwnd);
+            let pad = if w.layout_page { 0.0 } else { theme::PAD };
+            let high = if w.layout_page { theme::ROW_H } else { theme::BAR_H + theme::STRIP_H };
+            let px = |points: f32| (points * ctx.pixels_per_point()) as i32;
+            platform::is_showing(w.hwnd) && (l + px(pad)..r - px(pad)).contains(&x) && (t + px(pad)..(t + px(pad + high)).min(b)).contains(&y)
+        };
+        match self.others.iter().find(|w| row(w)) {
+            Some(onto) => self.moves.push(Move::Join(self.win.number, onto.number)),
+            None => {
+                if let (true, Some(tab)) = (self.win.layout_page, self.win.tabs.active()) {
+                    self.web.focus(tab.id);
+                }
+            }
+        }
+    }
+
+    /// Opens, joins and closes windows. The first window has its turn again here.
+    fn change_windows(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        for m in std::mem::take(&mut self.moves) {
+            match m {
+                Move::Open(win) => self.others.push(win),
+                Move::Join(from, to) => {
+                    let mut all: Vec<&mut Win> = std::iter::once(&mut self.win).chain(&mut self.others).collect();
+                    let Some(from) = all.iter().position(|w| w.number == from).map(|i| all.swap_remove(i)) else { continue };
+                    let Some(to) = all.into_iter().find(|w| w.number == to && !w.closing) else { continue };
+                    self.web.move_to(to.hwnd, &|id| from.tabs.has(id));
+                    while let Some(id) = from.tabs.tabs().first().map(|t| t.id) {
+                        to.tabs.add(from.tabs.take(id).unwrap());
+                    }
+                    to.input.clear();
+                    platform::to_front(to.hwnd);
+                }
+            }
+            ctx.request_repaint();
+        }
+        while !self.others.is_empty() {
+            let gone = |w: &Win| w.closing || w.tabs.is_empty();
+            let old = if let Some(i) = self.others.iter().position(gone) {
+                self.others.remove(i)
+            } else if gone(&self.win) {
+                // egui needs its first window, so that one takes over another's tabs and place.
+                let next = self.others.remove(0);
+                platform::take_place(self.win.hwnd, next.hwnd);
+                platform::style_window(Some(frame), self.win.hwnd, next.layout_page);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(if next.layout_page { theme::PAGE_MIN.into() } else { Vec2::ZERO }));
+                let next = Win { number: 0, hwnd: self.win.hwnd, window_styled: true, ..next };
+                std::mem::replace(&mut self.win, next)
+            } else {
+                break;
+            };
+            if old.settings_open.is_some() {
+                self.save_settings();
+            }
+            // Out of the closing window first: pages that stay, and downloads still running.
+            self.web.move_to(self.win.hwnd, &|id| self.win.tabs.has(id) || old.tabs.has(id));
+            for tab in old.tabs.tabs() {
+                self.web.close(tab.id);
+                self.pages.remove(&tab.id);
+            }
+            let text = session::to_text(&old.tabs);
+            if !text.is_empty() {
+                let before = self.just_closed.take().filter(|c| c.0.elapsed() < Duration::from_secs(10)).map_or(String::new(), |c| c.1);
+                self.just_closed = Some((Instant::now(), before + &text));
+            }
+            self.win.tabs.remember_closed(old.tabs);
+            ctx.request_repaint();
+        }
+    }
+
     /// Saves the open tabs when they changed (checked every few seconds, and on exit).
     fn save_session(&mut self, force: bool) {
         if !self.remember || (!force && self.saved_at.elapsed() < Duration::from_secs(3)) {
             return;
         }
         self.saved_at = Instant::now();
-        if let Err(e) = save_tabs(&session_file(), &self.tabs, &mut self.saved) {
+        self.just_closed.take_if(|c| c.0.elapsed() > Duration::from_secs(10));
+        let closed = self.just_closed.iter().map(|c| c.1.clone());
+        let text: String = closed.chain(self.windows().map(|w| session::to_text(&w.tabs))).collect();
+        if let Err(e) = save_tabs(&session_file(), text, &mut self.saved) {
             eprintln!("aero: couldn't save tabs: {e}");
         }
     }
@@ -839,8 +1046,7 @@ fn store_name(title: &str) -> String {
     title.rsplit_once(" - ").map_or(title, |parts| parts.0).chars().take(60).collect()
 }
 
-fn save_tabs(path: &std::path::Path, tabs: &TabStrip, saved: &mut String) -> std::io::Result<()> {
-    let text = session::to_text(tabs);
+fn save_tabs(path: &std::path::Path, text: String, saved: &mut String) -> std::io::Result<()> {
     if text != *saved {
         blocker::write_atomic(path, text.as_bytes())?;
         *saved = text;
@@ -854,7 +1060,7 @@ fn empty_session_replaces_previous_tabs() -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("aero-session-test-{}.txt", std::process::id()));
     let mut saved = String::from("https://example.com/\tExample\n");
     std::fs::write(&path, &saved)?;
-    let result = save_tabs(&path, &TabStrip::new(), &mut saved)
+    let result = save_tabs(&path, session::to_text(&TabStrip::new()), &mut saved)
         .and_then(|()| std::fs::read_to_string(&path));
     std::fs::remove_file(&path)?;
     assert_eq!(result?, "");
@@ -975,98 +1181,50 @@ fn page_rect_px(ctx: &egui::Context) -> PxRect {
     PxRect { x: 0, y: top, w: (size.x * ppp).round() as i32, h: ((size.y * ppp).round() as i32 - top).max(0) }
 }
 
+/// Where on a window the mouse holds it after tearing a tab off: on that tab.
+fn grip(page: bool) -> Vec2 {
+    if page { Vec2::new(130.0, theme::ROW_H / 2.0) } else { Vec2::new(theme::PAD + 60.0, theme::PAD + theme::BAR_H + theme::STRIP_H / 2.0) }
+}
+
+fn icon() -> egui::IconData {
+    egui::IconData { rgba: include_bytes!("../assets/aero-64.rgba").to_vec(), width: 64, height: 64 }
+}
+
 impl eframe::App for Aero {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if !self.window_styled {
-            self.window_styled = true;
-            platform::style_window(frame, false);
-            self.hwnd = platform::hwnd(frame);
-            #[cfg(windows)]
-            platform::MAIN_WINDOW.store(self.hwnd, std::sync::atomic::Ordering::Relaxed);
-        }
         let ctx = ui.ctx().clone();
-        if std::mem::take(&mut self.import) {
-            import_logins(self.hwnd);
-        }
-        if self.dragging && !ctx.input(|i| i.pointer.any_down()) {
-            self.dragging = false;
-            if let (true, Some(tab)) = (self.layout_page, self.tabs.active()) {
-                self.web.focus(tab.id);
-            }
-        }
-        if std::mem::take(&mut self.choose_banner) {
-            self.pick_banner(&ctx);
-        }
-        for event in self.web.events() {
-            self.on_web_event(&ctx, event);
-        }
+        self.inbox = self.web.events();
+        let front = self.windows().find(|w| platform::is_foreground(w.hwnd)).or(self.windows().find(|w| w.number == self.front)).map_or(0, |w| w.number);
+        self.front = front;
         self.extension_arrived();
         while let Ok(bytes) = self.avatar_got.1.try_recv() {
             self.avatar = avatar_texture(&ctx, &bytes);
         }
-        self.update_layout(&ctx, frame);
 
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || platform::is_foreground(self.hwnd) || self.offer.is_some() || self.settings_open.is_some();
-        let active = self.tabs.active().map(|t| (t.id, t.url.clone()));
-        let page = active.as_ref().and_then(|(id, _)| self.pages.get(id));
-        let blocked = match (&active, page) {
-            _ if !self.settings.block_ads => None,
-            (Some((_, url)), _) if self.web.blocking_off(url) => Some("Blocking off".to_owned()),
-            (_, Some(p)) if p.blocked > 0 => Some(format!("{} blocked", p.blocked)),
-            _ => None,
-        };
-        let state = ChromeState {
-            tabs: &self.tabs,
-            sites: &self.sites,
-            search: SEARCH[self.settings.search].0,
-            banner: self.banner.as_ref().map(|(t, least)| Banner { texture: t.id(), size: t.resolution_vec2(), dim: self.settings.dim.max(*least), at: self.settings.at }),
-            download: self.ring(),
-            window_focused: focused,
-            secure: active.as_ref().and_then(|(id, url)| self.web.secure(*id, url)),
-            page: self.page_amount(),
-            growing: self.grow.as_ref().is_some_and(|g| g.to_page),
-            focus_input: self.focus_input,
-            find: self.find.filter(|f| active.as_ref().is_some_and(|a| a.0 == f.0)).map(|f| (f.1, f.2)),
-            can_go_back: page.is_some_and(|p| p.can_go_back),
-            palette: self.row_palette(&ctx),
-            blocked,
-            loading: self.loading_line(&ctx),
-            avatar: self.avatar.as_ref().map(|t| t.id()),
-            icons: self.pages.iter().filter_map(|(id, p)| p.icon.as_ref().map(|(t, lum)| (*id, (t.id(), *lum)))).collect(),
-        };
-        let mut actions = Vec::new();
-        chrome::shortcuts(&ctx, &self.tabs, &mut actions);
-        let area = ui.max_rect();
-        chrome::show(ui, area, &state, &mut self.input, &mut actions);
-        if self.focus_input {
-            platform::take_keyboard(self.hwnd);
+        self.window(ui, Some(frame));
+        for i in 0..self.others.len() {
+            std::mem::swap(&mut self.win, &mut self.others[i]);
+            let n = self.win.number;
+            // Its own title until Aero has found the window by it.
+            let title = if self.win.hwnd == 0 { format!("Aero window {n}") } else { "Aero".to_owned() };
+            let builder = egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_position(self.win.place.min)
+                .with_inner_size(self.win.place.size())
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_icon(self.icon.clone());
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("window", n)), builder, |ui, _| {
+                if self.win.hwnd == 0 {
+                    self.win.hwnd = platform::window_titled(&title);
+                }
+                self.window(ui, None);
+            });
+            chrome::WINDOW.set(0);
+            std::mem::swap(&mut self.win, &mut self.others[i]);
         }
-        // Kept while shrinking, so the search bar takes the cursor once it is back.
-        if self.grow.is_none() {
-            self.focus_input = false;
-        }
-        for a in actions {
-            self.apply(&ctx, a);
-        }
-        // Start the engine while the first address is being typed, so the page opens sooner.
-        if !self.input.is_empty() {
-            self.web.warm_up();
-        }
-
-        // The page appears once the window has finished growing.
-        let active = self.tabs.active().map(|t| (t.id, t.url.as_str()));
-        let page_open = self.layout_page && self.grow.is_none();
-        self.web.layout(self.hwnd, active, page_rect_px(&ctx), page_open);
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        platform::resize_edges(self.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));
-        if !page_open || active.map(|a| a.0) != self.offer.as_ref().map(|o| o.tab) {
-            self.offer = None;
-        }
-        self.show_offer(&ctx);
-        if self.grow.is_some() {
-            self.close_settings(); // the place they hang from is moving
-        }
-        self.show_settings(&ctx);
+        self.inbox.clear(); // for tabs closed meanwhile
+        self.change_windows(&ctx, frame);
         self.save_session(false);
     }
 
@@ -1079,6 +1237,118 @@ impl eframe::App for Aero {
     /// Fully transparent: only the floating block (or the page window) is visible.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+impl Aero {
+    /// One window's turn: `self.win`. `frame` comes with the first window only.
+    fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
+        chrome::WINDOW.set(self.win.number);
+        let ctx = ui.ctx().clone();
+        if !self.win.window_styled {
+            self.win.window_styled = true;
+            if let Some(frame) = frame {
+                self.win.hwnd = platform::hwnd(frame);
+                #[cfg(windows)]
+                platform::MAIN_WINDOW.store(self.win.hwnd, std::sync::atomic::Ordering::Relaxed);
+            }
+            platform::style_window(frame, self.win.hwnd, self.win.layout_page);
+            if self.win.layout_page {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(theme::PAGE_MIN.into()));
+            }
+        }
+        // Closed from the taskbar or with Alt+F4. With other windows open, that's not the end of Aero.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.others.is_empty() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.win.closing = true;
+        }
+        self.follow_drag(&ctx);
+        if std::mem::take(&mut self.win.import) {
+            import_logins(self.win.hwnd);
+        }
+        if self.win.dragging && !ctx.input(|i| i.pointer.any_down()) {
+            self.win.dragging = false;
+            if let (true, Some(tab)) = (self.win.layout_page, self.win.tabs.active()) {
+                self.web.focus(tab.id);
+            }
+        }
+        if std::mem::take(&mut self.win.choose_banner) {
+            self.pick_banner(&ctx);
+        }
+        let front = self.front == self.win.number;
+        let (mine, rest) = std::mem::take(&mut self.inbox).into_iter().partition(|e| e.tab().map_or(front, |t| self.win.tabs.has(t)));
+        self.inbox = rest;
+        for event in Vec::<WebEvent>::into_iter(mine) {
+            self.on_web_event(&ctx, event);
+        }
+        self.update_layout(&ctx, frame);
+
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || platform::is_foreground(self.win.hwnd) || self.win.offer.is_some() || self.win.settings_open.is_some();
+        let active = self.win.tabs.active().map(|t| (t.id, t.url.clone()));
+        let page = active.as_ref().and_then(|(id, _)| self.pages.get(id));
+        let blocked = match (&active, page) {
+            _ if !self.settings.block_ads => None,
+            (Some((_, url)), _) if self.web.blocking_off(url) => Some("Blocking off".to_owned()),
+            (_, Some(p)) if p.blocked > 0 => Some(format!("{} blocked", p.blocked)),
+            _ => None,
+        };
+        let state = ChromeState {
+            tabs: &self.win.tabs,
+            sites: &self.sites,
+            search: SEARCH[self.settings.search].0,
+            banner: self.banner.as_ref().map(|(t, least)| Banner { texture: t.id(), size: t.resolution_vec2(), dim: self.settings.dim.max(*least), at: self.settings.at }),
+            download: self.ring(),
+            window_focused: focused,
+            secure: active.as_ref().and_then(|(id, url)| self.web.secure(*id, url)),
+            page: self.page_amount(),
+            growing: self.win.grow.as_ref().is_some_and(|g| g.to_page),
+            focus_input: self.win.focus_input,
+            find: self.win.find.filter(|f| active.as_ref().is_some_and(|a| a.0 == f.0)).map(|f| (f.1, f.2)),
+            can_go_back: page.is_some_and(|p| p.can_go_back),
+            palette: self.row_palette(&ctx),
+            blocked,
+            loading: self.loading_line(&ctx),
+            avatar: self.avatar.as_ref().map(|t| t.id()),
+            icons: self.pages.iter().filter_map(|(id, p)| p.icon.as_ref().map(|(t, lum)| (*id, (t.id(), *lum)))).collect(),
+        };
+        let mut actions = Vec::new();
+        chrome::shortcuts(&ctx, &self.win.tabs, &mut actions);
+        let area = ui.max_rect();
+        chrome::show(ui, area, &state, &mut self.win.input, &mut actions);
+        if self.win.focus_input {
+            platform::take_keyboard(self.win.hwnd);
+        }
+        // Kept while shrinking, so the search bar takes the cursor once it is back.
+        if self.win.grow.is_none() {
+            self.win.focus_input = false;
+        }
+        for a in actions {
+            self.apply(&ctx, a);
+        }
+        // Start the engine while the first address is being typed, so the page opens sooner.
+        if !self.win.input.is_empty() {
+            self.web.warm_up();
+        }
+
+        // The page appears once the window has finished growing.
+        let active = self.win.tabs.active().map(|t| (t.id, t.url.as_str()));
+        let page_open = self.win.layout_page && self.win.grow.is_none();
+        // The first window also looks after pages without a tab, which are finishing a download.
+        let first = self.win.number == 0;
+        let mine = |id| self.win.tabs.has(id) || (first && !self.others.iter().any(|w| w.tabs.has(id)));
+        if self.win.hwnd != 0 {
+            self.web.layout(self.win.hwnd, &mine, active, page_rect_px(&ctx), page_open);
+        }
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        platform::resize_edges(self.win.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));
+        if !page_open || active.map(|a| a.0) != self.win.offer.as_ref().map(|o| o.tab) {
+            self.win.offer = None;
+        }
+        self.show_offer(&ctx);
+        if self.win.grow.is_some() {
+            self.close_settings(); // the place they hang from is moving
+        }
+        self.show_settings(&ctx);
     }
 }
 
@@ -1133,7 +1403,7 @@ fn main() -> eframe::Result {
             .with_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_decorations(false)
             .with_transparent(true)
-            .with_icon(egui::IconData { rgba: include_bytes!("../assets/aero-64.rgba").to_vec(), width: 64, height: 64 }),
+            .with_icon(icon()),
         ..Default::default()
     };
     eframe::run_native("Aero", options, Box::new(move |cc| Ok(Box::new(Aero::new(cc, demo)))))

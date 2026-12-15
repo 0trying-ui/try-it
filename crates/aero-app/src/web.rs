@@ -47,6 +47,18 @@ pub enum WebEvent {
     EngineMissing(String),
 }
 
+impl WebEvent {
+    /// The tab it's about, if it's about one.
+    pub fn tab(&self) -> Option<TabId> {
+        use WebEvent::*;
+        match self {
+            Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) => Some(*t),
+            History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) => Some(*tab),
+            Popup(..) | Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
+        }
+    }
+}
+
 /// A login box on a page.
 pub struct LoginBox {
     /// The site: "https://example.com".
@@ -92,6 +104,7 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
         (false, false, 0x74) => Key::F5,
         (true, false, 0x09) => Key::Tab,
         (true, false, 0x46) => Key::F,
+        (true, false, 0x4E) => Key::N,
         (true, false, 0x4C) => Key::L,
         (true, false, 0x52) => Key::R,
         (true, false, 0x54) => Key::T,
@@ -377,6 +390,8 @@ mod imp {
     struct View {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
+        /// The window it's in.
+        parent: isize,
         /// Has had something to show; until then Aero's own backdrop shows, not a blank page.
         ready: bool,
         content_at: Option<Instant>,
@@ -554,7 +569,10 @@ mod imp {
                     }
                 }
             }
+            let mut parent = HWND::default();
+            let _ = unsafe { controller.ParentWindow(&mut parent) };
             let view = View {
+                parent: parent.0 as isize,
                 controller,
                 webview,
                 ready: false,
@@ -583,6 +601,16 @@ mod imp {
             self.shared.blocked.borrow_mut().remove(&tab);
         }
 
+        /// Puts these tabs' pages, as they are, into another of Aero's windows. Needed before a window
+        /// closes: its pages would go with it.
+        pub fn move_to(&mut self, parent: isize, mine: &dyn Fn(TabId) -> bool) {
+            for (_, v) in self.views.iter_mut().filter(|(id, v)| v.parent != parent && mine(**id)) {
+                let _ = unsafe { v.controller.SetParentWindow(HWND(parent as _)) };
+                v.parent = parent;
+                v.bounds = None;
+            }
+        }
+
         /// How safe the tab's connection is: see [`crate::chrome::ChromeState::secure`].
         pub fn secure(&self, tab: TabId, url: &str) -> Option<bool> {
             match self.views.get(&tab).and_then(|v| v.problem.as_ref()) {
@@ -594,11 +622,12 @@ mod imp {
             (url.starts_with("http") && !this_pc).then(|| secure(&self.shared, url))
         }
 
-        /// Call every frame: shows the active tab's page at `rect` (when `visible`) and hides
-        /// the rest. The active tab's page is made here when it has none yet: a tab restored
+        /// Call every frame for each window: of the tabs that are `mine`, shows the active one's
+        /// page at `rect` (when `visible`) and hides the rest. The active tab's page is made here when it has none yet: a tab restored
         /// from last time, one let go of to save memory, or after the engine restarted.
-        pub fn layout(&mut self, parent: isize, active: Option<(TabId, &str)>, rect: PxRect, visible: bool) {
+        pub fn layout(&mut self, parent: isize, mine: &dyn Fn(TabId) -> bool, active: Option<(TabId, &str)>, rect: PxRect, visible: bool) {
             self.parent = parent;
+            self.move_to(parent, mine);
             if let Some((tab, url)) = active {
                 if visible && !url.is_empty() && !self.views.contains_key(&tab) && !self.pending.contains_key(&tab) {
                     self.shared.page.borrow_mut().insert(tab, url.to_owned());
@@ -613,7 +642,7 @@ mod imp {
             // Keep one recently used background page available for quick switching.
             let recent = if self.low_memory {
                 self.views.iter()
-                    .filter(|(id, _)| Some(**id) != active && !self.closing.contains(*id))
+                    .filter(|(id, _)| mine(**id) && Some(**id) != active && !self.closing.contains(*id))
                     .max_by_key(|(_, view)| view.hidden_since)
                     .map(|(&id, _)| id)
             } else {
@@ -621,7 +650,7 @@ mod imp {
             };
             let suspend_after = if self.low_memory { LOW_MEMORY_SUSPEND } else { SUSPEND_AFTER };
             let mut discard = Vec::new();
-            for (&tab, v) in self.views.iter_mut() {
+            for (&tab, v) in self.views.iter_mut().filter(|(id, _)| mine(**id)) {
                 v.ready |= v.content_at.is_some_and(|t| t.elapsed() >= SHOW_AFTER);
                 unsafe {
                     if visible && active == Some(tab) {
@@ -1457,7 +1486,8 @@ mod imp_stub {
         pub fn navigate(&mut self, _parent: isize, _tab: TabId, _url: &str) {}
         pub fn adopt(&mut self, _popup: PopupId, _tab: TabId) {}
         pub fn close(&mut self, _tab: TabId) {}
-        pub fn layout(&mut self, _parent: isize, _active: Option<(TabId, &str)>, _rect: PxRect, _visible: bool) {}
+        pub fn move_to(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool) {}
+        pub fn layout(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool, _active: Option<(TabId, &str)>, _rect: PxRect, _visible: bool) {}
         pub fn events(&mut self) -> Vec<WebEvent> {
             Vec::new()
         }

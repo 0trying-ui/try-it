@@ -1,7 +1,9 @@
 //! Tab strip model: which tabs exist, which one is active, and what happens
 //! when tabs are opened, closed or switched. No UI code lives here.
 
-/// Stable identifier of a tab. Never reused within one [`TabStrip`].
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Stable identifier of a tab. Never reused while Aero runs, also across windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
 
@@ -30,7 +32,6 @@ pub const NEW_TAB_TITLE: &str = "New Tab";
 pub struct TabStrip {
     tabs: Vec<Tab>,
     active: usize,
-    next_id: u64,
     /// Closed tabs that had a page, with where they were, newest last.
     closed: Vec<(usize, Tab)>,
 }
@@ -47,9 +48,46 @@ impl Default for TabStrip {
 impl TabStrip {
     /// A strip with one empty "New Tab".
     pub fn new() -> Self {
-        let mut strip = Self { tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new() };
+        let mut strip = Self::empty();
         strip.open_new_tab();
         strip
+    }
+
+    /// A strip with just this tab, which comes from another window.
+    pub fn with(tab: Tab) -> Self {
+        Self { tabs: vec![tab], ..Self::empty() }
+    }
+
+    fn empty() -> Self {
+        Self { tabs: Vec::new(), active: 0, closed: Vec::new() }
+    }
+
+    pub fn has(&self, id: TabId) -> bool {
+        self.index_of(id).is_some()
+    }
+
+    /// Takes a tab out, to put it in another window. Its neighbour is activated as in [`Self::close`].
+    pub fn take(&mut self, id: TabId) -> Option<Tab> {
+        let i = self.index_of(id)?;
+        let tab = self.tabs.remove(i);
+        if i < self.active || (self.active >= self.tabs.len() && self.active > 0) {
+            self.active -= 1;
+        }
+        Some(tab)
+    }
+
+    /// Adds another window's tab at the end and activates it.
+    pub fn add(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Another window closed with these tabs: [`Self::reopen`] brings them back here.
+    pub fn remember_closed(&mut self, other: Self) {
+        let end = self.tabs.len();
+        self.closed.extend(other.closed);
+        self.closed.extend(other.tabs.into_iter().rev().filter(|t| !t.url.is_empty()).map(|t| (end, t)));
+        self.closed.drain(..self.closed.len().saturating_sub(MAX_CLOSED));
     }
 
     pub fn tabs(&self) -> &[Tab] {
@@ -83,8 +121,8 @@ impl TabStrip {
 
     /// Opens a tab right after the active one and activates it.
     pub fn open(&mut self, title: &str, url: &str) -> TabId {
-        let id = TabId(self.next_id);
-        self.next_id += 1;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = TabId(NEXT.fetch_add(1, Relaxed));
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, Tab { id, title: title.to_owned(), url: url.to_owned() });
         self.active = at;
@@ -119,21 +157,13 @@ impl TabStrip {
     /// or the left one when it was the last tab, like Chrome and Firefox.
     pub fn close(&mut self, id: TabId) -> CloseOutcome {
         let Some(i) = self.index_of(id) else { return CloseOutcome::NotFound };
-        let tab = self.tabs.remove(i);
-        if !tab.url.is_empty() {
+        if let Some(tab) = self.take(id).filter(|t| !t.url.is_empty()) {
             self.closed.push((i, tab));
             if self.closed.len() > MAX_CLOSED {
                 self.closed.remove(0);
             }
         }
-        if self.tabs.is_empty() {
-            self.active = 0;
-            return CloseOutcome::LastTabClosed;
-        }
-        if i < self.active || self.active >= self.tabs.len() {
-            self.active -= 1;
-        }
-        CloseOutcome::Closed
+        if self.tabs.is_empty() { CloseOutcome::LastTabClosed } else { CloseOutcome::Closed }
     }
 
     /// Brings back the last closed tab where it was, and activates it (Ctrl+Shift+T).
@@ -190,6 +220,38 @@ impl TabStrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_move_between_windows() {
+        let mut a = TabStrip::new();
+        let first = a.active().unwrap().id;
+        let two = a.open("Two", "https://two.example/");
+        let three = a.open("Three", "https://three.example/");
+        let mut b = TabStrip::with(a.take(three).unwrap());
+        assert!(a.is_active(two) && b.is_active(three) && !a.has(three));
+        assert!(a.take(three).is_none());
+        let new = b.open_new_tab();
+        assert!(!a.has(new)); // ids differ between windows
+        a.add(b.take(three).unwrap());
+        assert!(a.is_active(three) && a.len() == 3);
+        assert!(a.take(first).is_some() && a.is_active(three));
+        // The last tab leaves an empty window behind.
+        assert!(b.take(new).is_some() && b.is_empty() && b.active().is_none());
+    }
+
+    #[test]
+    fn a_closed_windows_tabs_come_back_in_order() {
+        let mut a = TabStrip::new();
+        let mut b = TabStrip::new();
+        b.open("One", "https://one.example/");
+        b.open("Two", "https://two.example/");
+        a.remember_closed(b);
+        a.reopen();
+        a.reopen();
+        assert!(a.reopen().is_none()); // the empty tab isn't worth it
+        let titles: Vec<&str> = a.tabs().iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["New Tab", "Two", "One"]);
+    }
 
     fn titles(s: &TabStrip) -> Vec<&str> {
         s.tabs().iter().map(|t| t.title.as_str()).collect()

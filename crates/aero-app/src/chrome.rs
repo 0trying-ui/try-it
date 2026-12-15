@@ -15,6 +15,16 @@ use eframe::egui::{
     Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2,
 };
 
+thread_local! {
+    /// Which of Aero's windows is being drawn. egui keeps one memory for all of them.
+    pub static WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An id for this part of this window.
+pub fn uid(part: impl std::hash::Hash + std::fmt::Debug) -> Id {
+    Id::unique((WINDOW.get(), part))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Minimize,
@@ -26,6 +36,11 @@ pub enum Action {
     Extensions,
     StartDrag,
     ActivateTab(TabId),
+    /// The tab was dragged out of the row: it gets a window of its own.
+    TearTab(TabId),
+    /// The only tab is being dragged, and the window with it.
+    DragLastTab,
+    NewWindow,
     CloseTab(TabId),
     NewTab,
     /// Enter pressed in the search bar or address pill, with what was typed.
@@ -225,7 +240,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     shadow(ui, g.bar.union(g.strip), t::RADIUS, 1.0);
 
     // Bar first, so everything on it paints over it and wins clicks over its drag area.
-    let resp = ui.interact(g.bar, Id::unique("search-bar"), Sense::click_and_drag());
+    let resp = ui.interact(g.bar, uid("search-bar"), Sense::click_and_drag());
     if resp.drag_started() {
         out.push(Action::StartDrag);
     }
@@ -249,7 +264,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
 fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
     let pal = &st.palette;
     let g = row_geo(ui, area, st);
-    let bg = ui.interact(g.row, Id::unique("page-row"), Sense::click_and_drag());
+    let bg = ui.interact(g.row, uid("page-row"), Sense::click_and_drag());
     if bg.drag_started() {
         out.push(Action::StartDrag);
     }
@@ -333,7 +348,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     settings_button(ui, b.settings.lerp(r.settings, p), pal, out);
 
     let faded = ChromeState { palette: pal.faded(row_alpha), focus_input: false, ..st.clone() };
-    ui.data_mut(|d| d.insert_temp(Id::unique("address-editing"), false)); // the search bar has the text box
+    ui.data_mut(|d| d.insert_temp(uid("address-editing"), false)); // the search bar has the text box
     if let (Some(rect), Some(label)) = (r.blocked, &st.blocked) {
         blocked_label(ui, label, rect, &faded.palette, out);
     }
@@ -362,7 +377,7 @@ fn loading_line(ui: &Ui, row: Rect, st: &ChromeState<'_>, alpha: f32) {
 /// the site (or on again).
 fn blocked_label(ui: &mut Ui, label: &str, r: Rect, pal: &t::Palette, out: &mut Vec<Action>) {
     let resp = ui
-        .interact(r, Id::unique("blocked"), Sense::click())
+        .interact(r, uid("blocked"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Ads and trackers blocked on this page. Click to turn blocking off or on for this site.");
     if resp.hovered() {
@@ -378,7 +393,7 @@ fn blocked_label(ui: &mut Ui, label: &str, r: Rect, pal: &t::Palette, out: &mut 
 /// Quiet "‹": dim when there is nowhere to go back to, brighter when there is.
 /// A ring that fills while files download, around an arrow; "!" if one failed. Click to see the file.
 fn download_ring(ui: &mut Ui, r: Rect, ring: Ring, pal: &t::Palette, out: &mut Vec<Action>) {
-    let resp = ui.interact(r, Id::unique("download-ring"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = ui.interact(r, uid("download-ring"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(r, 8, pal.hover);
     }
@@ -409,7 +424,7 @@ fn download_ring(ui: &mut Ui, r: Rect, ring: Ring, pal: &t::Palette, out: &mut V
 
 /// Two sliders, the mark for settings, in the same thin line as − and ×.
 fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>) {
-    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), Id::unique("settings"), Sense::click());
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), uid("settings"), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Settings");
     let s = Stroke::new(1.2, if resp.hovered() { pal.text } else { pal.glyph });
     for (dy, knob) in [(-3.5, 2.5), (3.5, -2.5)] {
@@ -425,7 +440,7 @@ fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>
 
 /// A puzzle piece, the usual mark for extensions, in the same thin line.
 fn extensions_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>) {
-    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), Id::unique("extensions"), Sense::click());
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), uid("extensions"), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Extensions");
     let s = Stroke::new(1.2, if resp.hovered() { pal.text } else { pal.glyph });
     // A square with a round knob on its top and right sides.
@@ -480,7 +495,7 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
         .with_resizable(false)
         .with_taskbar(false)
         .with_always_on_top();
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(title), builder, |ui, _| {
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
         let pal = t::Palette::on(rgb(t::BAR_FILL));
         ui.painter().rect(ui.max_rect().shrink(0.5), 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
@@ -651,7 +666,7 @@ pub enum Pick {
 pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], selected: &mut Option<usize>, focus: bool, armed: bool) -> Pick {
     const ROW: f32 = 36.0;
     let size = Vec2::new(width, ROW * rows.len().min(6) as f32 + 10.0);
-    let id = egui::ViewportId::from_hash_of("login-list");
+    let id = egui::ViewportId::from_hash_of((WINDOW.get(), "login-list"));
     let builder = egui::ViewportBuilder::default()
         .with_title("Aero saved logins")
         .with_position(at)
@@ -720,7 +735,7 @@ pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], se
 
 fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut Vec<Action>) {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(r, Id::unique("back"), sense);
+    let resp = ui.interact(r, uid("back"), sense);
     let color = if !enabled {
         pal.line
     } else if resp.hovered() {
@@ -741,7 +756,7 @@ fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut 
 }
 
 fn reload_button(ui: &mut Ui, r: Rect, pal: &t::Palette, out: &mut Vec<Action>) {
-    let resp = ui.interact(r, Id::unique("reload"), Sense::click()).on_hover_text("Reload");
+    let resp = ui.interact(r, uid("reload"), Sense::click()).on_hover_text("Reload");
     if resp.hovered() {
         ui.painter().rect_filled(r, 8, pal.hover);
     }
@@ -775,7 +790,7 @@ fn login_size(ui: &Ui, st: &ChromeState<'_>) -> Vec2 {
 /// Your round Google picture, or a small white "Log in" pill before you sign in.
 fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     let pal = &st.palette;
-    let resp = ui.interact(r, Id::unique("login"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = ui.interact(r, uid("login"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let resp = if let Some(pic) = st.avatar {
         egui::Image::new((pic, r.size())).corner_radius(13).paint_at(ui, r);
         resp.on_hover_text("Google account")
@@ -793,7 +808,7 @@ fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action
 /// A frameless one-line text box. Enter sends `Action::Go`. Returns whether it has focus.
 fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, pal: &t::Palette, sites: &Sites, search: &str, out: &mut Vec<Action>) -> bool {
     let edit = TextEdit::singleline(input)
-        .id(Id::unique("address-input"))
+        .id(uid("address-input"))
         .frame(egui::Frame::NONE)
         .font(t::regular(size))
         .text_color(pal.text)
@@ -808,7 +823,7 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
     let resp = ui.put(r, edit);
     // Select it all, so typing replaces the old address. egui drops a selection made before the
     // box has the keyboard, so this waits until it does.
-    let select = Id::unique("address-select-all");
+    let select = uid("address-select-all");
     if focus {
         resp.request_focus();
         ui.data_mut(|d| d.insert_temp(select, true));
@@ -849,11 +864,11 @@ fn select_from(ui: &Ui, id: Id, text: &str, from: usize) {
 /// the next match, Shift+Enter to the one before, Esc closes.
 fn find_box(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, (at, of): (i32, i32), input: &mut String, out: &mut Vec<Action>) {
     let pal = &st.palette;
-    ui.data_mut(|d| d.insert_temp(Id::unique("address-editing"), false));
+    ui.data_mut(|d| d.insert_temp(uid("address-editing"), false));
     ui.painter().rect_filled(r, 10, pal.pill);
 
     let close = Rect::from_center_size(Pos2::new(r.right() - 17.0, r.center().y), Vec2::splat(24.0));
-    let x = ui.interact(close, Id::unique("find-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let x = ui.interact(close, uid("find-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let (c, ink) = (close.center(), Stroke::new(1.2, if x.hovered() { pal.text } else { pal.dim }));
     ui.painter().line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], ink);
     ui.painter().line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], ink);
@@ -868,7 +883,7 @@ fn find_box(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, (at, of): (i32, i32), in
     ui.visuals_mut().selection.stroke.color = pal.text;
     let text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), Pos2::new(text_right, r.bottom()));
     let edit = TextEdit::singleline(input)
-        .id(Id::unique("find-input"))
+        .id(uid("find-input"))
         .frame(egui::Frame::NONE)
         .font(t::regular(13.5))
         .text_color(pal.text)
@@ -897,10 +912,10 @@ fn find_box(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, (at, of): (i32, i32), in
 /// The address of the open page: lock, host bright, the rest dim. Click it to type.
 fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
     let pal = &st.palette;
-    let editing_id = Id::unique("address-editing");
+    let editing_id = uid("address-editing");
     let mut editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     let url = st.tabs.active().map(|t| t.url.as_str()).unwrap_or("");
-    let resp = ui.interact(r, Id::unique("address-pill"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
+    let resp = ui.interact(r, uid("address-pill"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
     if (resp.clicked() || st.focus_input) && !editing {
         editing = true;
         *input = url.to_owned();
@@ -960,7 +975,7 @@ fn window_buttons(ui: &mut Ui, marks: Vec<(Action, Pos2, f32)>, st: &ChromeState
         // Hit area bigger than the mark, so it is easy to click.
         let hit = Rect::from_center_size(c, Vec2::splat(t::BTN_D + t::BTN_GAP));
         let resp = ui
-            .interact(hit, Id::unique(("window-button", i)), Sense::click())
+            .interact(hit, uid(("window-button", i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let p = ui.painter();
         match action {
@@ -985,7 +1000,7 @@ fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, st: &ChromeState<'_>, out: &
     let pal = &st.palette;
     let corner = CornerRadius { nw: 0, ne: 0, sw: t::RADIUS, se: t::RADIUS };
     // Empty parts of the strip also move the window.
-    let bg = ui.interact(strip, Id::unique("tab-strip"), Sense::click_and_drag());
+    let bg = ui.interact(strip, uid("tab-strip"), Sense::click_and_drag());
     if bg.drag_started() {
         out.push(Action::StartDrag);
     }
@@ -1003,6 +1018,9 @@ fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, st: &ChromeState<'_>, out: &
 }
 
 /// The tabs and "+" inside `inner`. The mouse wheel over `wheel_area` scrolls them.
+/// How far out of the row a tab must be dragged to leave it.
+const TEAR_AFTER: f32 = 14.0;
+
 fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     let (tabs, pal) = (st.tabs, &st.palette);
     let plus_w = 32.0;
@@ -1014,7 +1032,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     let content_w = n * (tab_w + gap) - gap;
     let max_scroll = (content_w - view.width()).max(0.0);
 
-    let scroll_id = Id::unique("tab-scroll");
+    let scroll_id = uid("tab-scroll");
     let (mut scroll, last_active) =
         ui.data(|d| d.get_temp::<(f32, Option<TabId>)>(scroll_id)).unwrap_or_default();
     if ui.rect_contains_pointer(wheel_area) {
@@ -1039,19 +1057,19 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     let p = ui.painter_at(view);
     let ctx = ui.ctx().clone();
     // Tabs slide to their places, and a new tab grows in from nothing.
-    let seen_id = Id::unique("tabs-seen");
+    let seen_id = uid("tabs-seen");
     let mut seen: Vec<TabId> = ui.data(|d| d.get_temp(seen_id)).unwrap_or_default();
     let slots: Vec<(f32, f32)> = tabs
         .tabs()
         .iter()
         .enumerate()
         .map(|(i, tab)| {
-            let grow_id = Id::unique(("tab-grow", tab.id));
+            let grow_id = uid(("tab-grow", tab.id));
             if !seen.contains(&tab.id) {
                 ctx.animate_value_with_time(grow_id, 0.0, t::TAB_SECS); // start from nothing
             }
             let grow = ctx.animate_value_with_time(grow_id, 1.0, t::TAB_SECS);
-            let x = ctx.animate_value_with_time(Id::unique(("tab-x", tab.id)), i as f32 * (tab_w + gap), t::TAB_SECS);
+            let x = ctx.animate_value_with_time(uid(("tab-x", tab.id)), i as f32 * (tab_w + gap), t::TAB_SECS);
             (x, tab_w * grow)
         })
         .collect();
@@ -1059,7 +1077,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     ui.data_mut(|d| d.insert_temp(seen_id, seen));
     // The active tab's highlight slides from the old tab to the new one.
     let (ax, aw) = slots.get(tabs.active_index()).copied().unwrap_or_default();
-    let hx = ctx.animate_value_with_time(Id::unique("tab-highlight"), ax, t::TAB_SECS);
+    let hx = ctx.animate_value_with_time(uid("tab-highlight"), ax, t::TAB_SECS);
     p.rect_filled(Rect::from_min_size(Pos2::new(view.left() - scroll + hx, inner.top()), Vec2::new(aw, inner.height())), 9, pal.active);
 
     for (tab, &(x, w)) in tabs.tabs().iter().zip(&slots) {
@@ -1070,7 +1088,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         }
         let active = tabs.is_active(tab.id);
         // Takes drags too, so only the empty row moves the window.
-        let resp = ui.interact(hit, Id::unique(("tab", tab.id)), Sense::click_and_drag());
+        let resp = ui.interact(hit, uid(("tab", tab.id)), Sense::click_and_drag());
         // By place, not `resp.hovered()`: that ends over the × on top, which would hide it, and flicker.
         let hovered = ui.rect_contains_pointer(hit);
 
@@ -1099,7 +1117,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         let mut x_clicked = false;
         if show_x {
             let xr = ui
-                .interact(x_rect.intersect(view), Id::unique(("tab-close", tab.id)), Sense::click_and_drag())
+                .interact(x_rect.intersect(view), uid(("tab-close", tab.id)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if xr.hovered() {
                 p.rect_filled(x_rect, 5, pal.hover);
@@ -1129,6 +1147,16 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
             p.galley(pos, galley, color);
         }
 
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            let out_of_row = ui.input(|i| i.pointer.latest_pos()).is_some_and(|at| !wheel_area.expand(TEAR_AFTER).contains(at));
+            if tabs.len() == 1 {
+                if resp.drag_started() {
+                    out.push(Action::DragLastTab);
+                }
+            } else if out_of_row {
+                out.push(Action::TearTab(tab.id));
+            }
+        }
         if x_clicked || resp.middle_clicked() {
             out.push(Action::CloseTab(tab.id));
         } else if resp.clicked() {
@@ -1149,7 +1177,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     let plus_left = (view.left() + content_w).min(view.right()) + gap;
     let plus = Rect::from_min_size(Pos2::new(plus_left, inner.top()), Vec2::new(plus_w, inner.height()));
     let pr = ui
-        .interact(plus, Id::unique("new-tab"), Sense::click_and_drag())
+        .interact(plus, uid("new-tab"), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     if pr.hovered() {
@@ -1202,6 +1230,9 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         }
         if i.consume_key(Modifiers::COMMAND, Key::T) {
             out.push(Action::NewTab);
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::N) {
+            out.push(Action::NewWindow);
         }
         if i.consume_key(Modifiers::COMMAND, Key::W) {
             if let Some(tab) = tabs.active() {
@@ -1276,6 +1307,10 @@ mod tests {
     /// Draws a page row with two tabs, frame after frame, with the mouse at each place in turn.
     /// Returns what was drawn and asked for in each frame.
     fn mouse_over_row(places: &[(f32, bool)]) -> Vec<(String, Vec<Action>)> {
+        mouse_path(&places.iter().map(|&(x, press)| (x, t::ROW_H / 2.0, press)).collect::<Vec<_>>())
+    }
+
+    fn mouse_path(places: &[(f32, f32, bool)]) -> Vec<(String, Vec<Action>)> {
         let ctx = egui::Context::default();
         t::install_fonts(&ctx);
         let mut tabs = TabStrip::new();
@@ -1304,8 +1339,8 @@ mod tests {
         };
         let mut down = false;
         let mut frames = Vec::new();
-        for (i, &(x, press)) in places.iter().enumerate() {
-            let pos = Pos2::new(x, t::ROW_H / 2.0);
+        for (i, &(x, y, press)) in places.iter().enumerate() {
+            let pos = Pos2::new(x, y);
             let mut events = vec![egui::Event::PointerMoved(pos)];
             if press != down {
                 down = press;
@@ -1334,6 +1369,17 @@ mod tests {
         assert!(drags(600.0), "empty row");
         assert!(!drags(120.0), "a tab");
         assert!(!drags(900.0), "the address");
+    }
+
+    #[test]
+    fn a_tab_leaves_the_row_only_when_dragged_out_of_it() {
+        // Along the row, then down to `y` with the button held.
+        let tears = |y: f32| {
+            let path = [(120.0, 20.0, false), (120.0, 20.0, false), (120.0, 20.0, true), (160.0, 22.0, true), (170.0, y, true), (170.0, y, true)];
+            mouse_path(&path).iter().any(|f| matches!(f.1[..], [Action::TearTab(_)]))
+        };
+        assert!(tears(100.0) && tears(-30.0));
+        assert!(!tears(45.0), "a little below the row isn't out of it");
     }
 
     #[test]
