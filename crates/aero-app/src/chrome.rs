@@ -6,6 +6,7 @@
 use crate::theme::{self as t, rgb};
 use aero_core::address::display_parts;
 use aero_core::tabs::{TabId, TabStrip};
+use std::collections::HashMap;
 use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, CursorIcon, Id, Key, Pos2, Rect, Sense,
     Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2,
@@ -53,6 +54,9 @@ pub struct ChromeState<'a> {
     pub loading: Option<(f32, f32)>,
     /// Your Google picture, once signed in; it takes the "Log in" button's place.
     pub avatar: Option<egui::TextureId>,
+    /// Each tab's site icon, where there is one; the others get a letter tile.
+    /// With how light each icon is (0–1).
+    pub icons: HashMap<TabId, (egui::TextureId, f32)>,
 }
 
 /// Lays out and paints everything inside `area` (the window's content rect).
@@ -138,7 +142,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
         ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
     window_buttons(ui, vec![(Action::Minimize, g.marks[0], 1.0), (Action::Close, g.marks[1], 1.0)], st, out);
-    tab_strip(ui, g.strip, g.tabs, st.tabs, pal, out);
+    tab_strip(ui, g.strip, g.tabs, st, out);
 }
 
 /// One row with a page open: log in · tabs · address · − □ ×.
@@ -164,7 +168,7 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     let marks = vec![(Action::Minimize, g.marks[0], 1.0), (Action::ToggleMaximize, g.marks[1], 1.0), (Action::Close, g.marks[2], 1.0)];
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
-    tabs_row(ui, g.tabs, g.row, st.tabs, pal, out);
+    tabs_row(ui, g.tabs, g.row, st, out);
     loading_line(ui, g.row, st, 1.0);
 }
 
@@ -219,7 +223,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     }
     address_pill(ui, r.pill, &faded, &mut String::new(), out);
     back_button(ui, r.back, st.can_go_back, &faded.palette, out);
-    tabs_row(ui, mix(b.tabs, r.tabs), band, st.tabs, pal, out);
+    tabs_row(ui, mix(b.tabs, r.tabs), band, st, out);
     loading_line(ui, band, st, row_alpha);
 }
 
@@ -409,7 +413,8 @@ fn window_buttons(ui: &mut Ui, marks: Vec<(Action, Pos2, f32)>, st: &ChromeState
     }
 }
 
-fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, tabs: &TabStrip, pal: &t::Palette, out: &mut Vec<Action>) {
+fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
+    let pal = &st.palette;
     let corner = CornerRadius { nw: 0, ne: 0, sw: t::RADIUS, se: t::RADIUS };
     // Empty parts of the strip also move the window.
     let bg = ui.interact(strip, Id::unique("tab-strip"), Sense::click_and_drag());
@@ -424,11 +429,12 @@ fn tab_strip(ui: &mut Ui, strip: Rect, inner: Rect, tabs: &TabStrip, pal: &t::Pa
     // Outline around bar + strip as one shape.
     let block = Rect::from_min_max(strip.min - Vec2::new(0.0, t::BAR_H), strip.max);
     ui.painter().rect_stroke(block, t::RADIUS, Stroke::new(1.0, pal.line), StrokeKind::Inside);
-    tabs_row(ui, inner, strip, tabs, pal, out);
+    tabs_row(ui, inner, strip, st, out);
 }
 
 /// The tabs and "+" inside `inner`. The mouse wheel over `wheel_area` scrolls them.
-fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, tabs: &TabStrip, pal: &t::Palette, out: &mut Vec<Action>) {
+fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
+    let (tabs, pal) = (st.tabs, &st.palette);
     let plus_w = 32.0;
     let gap = 2.0;
     // Tabs live in `view`; past MIN_TAB_W they stop shrinking and scroll sideways instead.
@@ -500,12 +506,20 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, tabs: &TabStrip, pal: &t
             p.rect_filled(r, 9, pal.hover);
         }
 
-        // Letter tile until real favicons arrive with the engine.
+        // The site's own icon, or a letter tile until it has one.
         let tile = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.center().y - 8.0), Vec2::splat(16.0));
-        let (fill, ink) = if active { (pal.tile_active, pal.text) } else { (pal.tile, pal.dim) };
-        p.rect_filled(tile, 4, fill);
-        let letter: String = tab.title.chars().next().unwrap_or('F').to_uppercase().collect();
-        p.text(tile.center(), Align2::CENTER_CENTER, letter, t::semibold(9.5), ink);
+        if let Some(&(icon, lum)) = st.icons.get(&tab.id) {
+            // An icon that blends into the row (white on a light page) sits on a plate of the row's ink.
+            if t::contrast(lum, t::luminance(pal.row)) < t::ICON_PLATE_BELOW {
+                p.rect_filled(tile.expand(2.0), 5, pal.text);
+            }
+            p.image(icon, tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        } else {
+            let (fill, ink) = if active { (pal.tile_active, pal.text) } else { (pal.tile, pal.dim) };
+            p.rect_filled(tile, 4, fill);
+            let letter: String = tab.title.chars().next().unwrap_or('F').to_uppercase().collect();
+            p.text(tile.center(), Align2::CENTER_CENTER, letter, t::semibold(9.5), ink);
+        }
 
         // Close button on the active and hovered tabs.
         let show_x = (active || hovered) && w > 70.0;

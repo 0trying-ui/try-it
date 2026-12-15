@@ -55,6 +55,8 @@ struct PageInfo {
     /// The colour along the page's top edge, which the row takes on.
     color: Option<[u8; 3]>,
     blocked: u32,
+    /// The site's icon for the tab, and how light it is (0–1).
+    icon: Option<(egui::TextureHandle, f32)>,
 }
 
 /// The window growing into the page layout, or shrinking back to the block.
@@ -106,6 +108,13 @@ impl Aero {
             tabs.move_tab(blank, tabs.len());
             tabs.activate(blank);
         }
+        // Restored tabs show their site's icon from last time until they load.
+        let mut pages: HashMap<TabId, PageInfo> = HashMap::new();
+        for tab in tabs.tabs() {
+            if let Some(png) = icon_file(&tab.url).and_then(|f| std::fs::read(f).ok()) {
+                pages.entry(tab.id).or_default().icon = icon_texture(&cc.egui_ctx, &png);
+            }
+        }
         Self {
             tabs,
             window_styled: false,
@@ -115,7 +124,7 @@ impl Aero {
             hwnd: 0,
             layout_page: false,
             grow: None,
-            pages: HashMap::new(),
+            pages,
             page_window: None,
             remember: !demo,
             saved: String::new(),
@@ -201,6 +210,14 @@ impl Aero {
             }
             WebEvent::Color(tab, c) => self.pages.entry(tab).or_default().color = Some(c),
             WebEvent::Blocked(tab, n) => self.pages.entry(tab).or_default().blocked = n,
+            WebEvent::Icon(tab, png) => {
+                let icon = icon_texture(ctx, &png);
+                // Kept per site, so tabs brought back next time show it before they load.
+                if let (Some(_), Some(file)) = (&icon, self.tabs.tabs().iter().find(|t| t.id == tab).and_then(|t| icon_file(&t.url))) {
+                    let _ = blocker::write_atomic(&file, &png);
+                }
+                self.pages.entry(tab).or_default().icon = icon;
+            }
             WebEvent::Popup(popup, url) => {
                 let id = self.tabs.open(&address::display_parts(&url).0, &url);
                 self.web.adopt(popup, id);
@@ -361,6 +378,29 @@ fn session_file() -> std::path::PathBuf {
     web::data_dir().join("session.txt")
 }
 
+/// Where a site's icon is kept: `Icons\<host>.png`.
+/// shortcut: never cleaned up (a few KB per site visited); prune old ones if it ever matters.
+fn icon_file(url: &str) -> Option<std::path::PathBuf> {
+    let host = address::display_parts(url).0;
+    let safe: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    (!safe.is_empty() && url.starts_with("http")).then(|| web::data_dir().join("Icons").join(format!("{safe}.png")))
+}
+
+/// Site icons are drawn at 16 px; 32 keeps them sharp on zoomed screens. Also returns how
+/// light the icon is, so one made for dark backgrounds can get a plate on a light row.
+fn icon_texture(ctx: &egui::Context, png: &[u8]) -> Option<(egui::TextureHandle, f32)> {
+    let px = platform::decode_image(png, 32)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([32, 32], &px);
+    let (mut light, mut seen) = (0.0, 0.0);
+    for c in image.pixels() {
+        let a = c.a() as f32 / 255.0;
+        light += a * theme::luminance(*c);
+        seen += a;
+    }
+    let lum = if seen > 0.0 { light / seen } else { 0.5 };
+    Some((ctx.load_texture("site-icon", image, egui::TextureOptions::LINEAR), lum))
+}
+
 fn avatar_file() -> std::path::PathBuf {
     web::data_dir().join("account.img")
 }
@@ -414,6 +454,7 @@ impl eframe::App for Aero {
             blocked,
             loading: self.loading_line(&ctx),
             avatar: self.avatar.as_ref().map(|t| t.id()),
+            icons: self.pages.iter().filter_map(|(id, p)| p.icon.as_ref().map(|(t, lum)| (*id, (t.id(), *lum)))).collect(),
         };
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.tabs, &mut actions);

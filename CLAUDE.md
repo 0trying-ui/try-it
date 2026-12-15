@@ -53,6 +53,7 @@ cargo run -p aero-app            # one "New Tab" (plus last time's tabs)
 cargo run -p aero-app -- --demo  # four sample tabs, as in the mockup; tabs aren't saved
 cargo test --workspace
 ```
+**Testing by hand or script:** start the test copy with `LOCALAPPDATA` pointing at a scratch folder. Otherwise it shares the person's real tabs, logins and icons, and clearing `session.txt` between tests deletes their open tabs (this happened on 15 Dec 2026). Scripts that send keys must check that Aero is the front window first.
 **On Windows** you need Rust and the MSVC build tools (one-time, about 5–10 GB):
 ```
 winget install Rustlang.Rustup
@@ -64,7 +65,7 @@ Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped �
 
 **Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds a Start menu shortcut and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
 
-**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `account.img` (your Google picture), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
+**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `Icons\` (one small picture per site, for the tabs), `account.img` (your Google picture), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
 Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window manager.
 
 ## What works now
@@ -72,6 +73,7 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - **New tab shrinks to the block** (the person's choice): + or Ctrl+T with pages open shrinks the window back to the floating search block; Enter grows it again. Switching to a tab with a page grows it.
 - Pages are hidden until they have something to show (350 ms after content starts arriving, or once parsed), with the row colour behind, so no white flash. A thin loading line (the row's text colour) runs along the bottom of the row while a page loads, then fills and fades.
 - Adaptive row colour (from the Firefox add-on "Adaptive Tab Bar Color"): the injected page script reads the colour at the page's top edge (needs 5 of 7 sample points to agree) and posts it; the row eases to it over 0.25 s, per tab. Light rows get dark text.
+- Site icons on tabs: WebView2 hands over each page's icon as a picture once the page has finished loading (`FaviconChanged`); until then, and for sites without one, the tab shows a letter tile. Saved per site in `Icons\`, so restored tabs show theirs at once. An icon that blends into the row (GitHub's white one on a white page) gets a small plate behind it (`ICON_PLATE_BELOW`).
 - Tabs animate: slide to new places, a new tab grows in, the active highlight slides (`TAB_SECS` 0.16 s).
 - Ad blocker: EasyList + EasyPrivacy + Fanboy cookie list. Network requests blocked (403), plus cosmetic hiding of leftover ad boxes and cookie banners. "N blocked" label in the row; click it to turn blocking off for that site ("Blocking off"), saved in `Filters\off-sites.txt`.
 - Error pages: offline, site not answering, page crashed (other tabs fine), unsafe certificate (Go back / quiet "Continue anyway"). Buttons carry a per-run secret so web pages can't press them. If the engine's main process dies, pages are remade when shown. Crash of Aero itself → message box + `crash.log`; tabs are saved every 3 s so they come back.
@@ -86,7 +88,6 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 
 ## Known gaps
 - Grow target assumes the window is on the main monitor at (0,0).
-- Tab icons are letter tiles, not favicons.
 - Pages only on Windows.
 - The Claude Security scan couldn't run here (needs the Workflow tool); a manual check fixed popup spam and pinned the list download to Windows' curl over HTTPS only.
 

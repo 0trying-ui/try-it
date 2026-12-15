@@ -21,6 +21,8 @@ pub enum WebEvent {
     /// A page opened a new window (a link with target=_blank, a sign-in popup): open it as a tab
     /// with [`Web::adopt`].
     Popup(PopupId, String),
+    /// The page's site icon as PNG bytes (empty: it has none).
+    Icon(TabId, Vec<u8>),
     /// Signed in to Google, with this picture (`None`: signed out).
     Account(Option<String>),
     /// "Go back" on an Aero page in a tab that has nothing to go back to: close the tab.
@@ -87,7 +89,25 @@ mod imp {
     use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_ALL, STREAM_SEEK_SET};
+
+    /// All the bytes of a small COM stream (a site icon: a few KB; capped at 1 MB).
+    fn read_stream(stream: &IStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        unsafe {
+            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+            loop {
+                let mut n = 0u32;
+                let ok = stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n)).is_ok();
+                if !ok || n == 0 || out.len() > 1 << 20 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        out
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 
     /// A hidden tab's page is paused after this long, and let go of entirely (its memory freed;
@@ -769,6 +789,25 @@ mod imp {
             Ok(())
         }));
         webview.add_ContentLoading(&h, &mut token)?;
+
+        // The site's icon for its tab: WebView2 says when it changes and hands it over as PNG.
+        if let Ok(w15) = webview.cast::<ICoreWebView2_15>() {
+            let s = shared.clone();
+            let h = FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(sender) = sender else { return Ok(()) };
+                let s = s.clone();
+                let done = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                    let png = match (result, stream) {
+                        (Ok(()), Some(stream)) => read_stream(&stream),
+                        _ => Vec::new(),
+                    };
+                    s.note(Note::App(WebEvent::Icon(tab, png)));
+                    Ok(())
+                }));
+                unsafe { sender.cast::<ICoreWebView2_15>()?.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &done) }
+            }));
+            w15.add_FaviconChanged(&h, &mut token)?;
+        }
 
         let s = shared.clone();
         let h = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {

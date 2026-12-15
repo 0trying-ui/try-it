@@ -81,6 +81,23 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// How light a colour looks to the eye (WCAG relative luminance), 0 (black) to 1 (white).
+pub fn luminance(c: Color32) -> f32 {
+    let ch = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
+
+/// WCAG contrast ratio between two luminances: 1 (same) to 21 (black on white).
+pub fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// A site icon with less contrast than this against the row gets a plate behind it.
+pub const ICON_PLATE_BELOW: f32 = 1.6;
+
 /// Colours for the top row. Dark by default; with a page open it takes the colour of the
 /// page's top edge (like Firefox's "Adaptive Tab Bar Color"), with dark text on light pages.
 #[derive(Clone, Copy)]
@@ -168,19 +185,17 @@ mod tests {
         // Dim text (inactive tabs, "12 blocked") stays readable: WCAG 4.5:1 for small text.
         for row in [Color32::WHITE, rgb(0xF6F8FA), rgb(0x0D1117), Color32::BLACK, rgb(STRIP_FILL)] {
             let p = Palette::on(row);
-            assert!(contrast(p.dim, row) >= 4.5, "{row:?}: {}", contrast(p.dim, row));
+            let ratio = contrast(luminance(p.dim), luminance(row));
+            assert!(ratio >= 4.5, "{row:?}: {ratio}");
         }
     }
 
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let ch = |v: u8| {
-                let v = v as f32 / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    #[test]
+    fn icon_plate_only_when_icon_blends_in() {
+        let on = |icon: u32, row: u32| contrast(luminance(rgb(icon)), luminance(rgb(row)));
+        assert!(on(0xFFFFFF, 0xFFFFFF) < ICON_PLATE_BELOW); // white GitHub icon on a white page
+        assert!(on(0x000000, 0x0D1117) < ICON_PLATE_BELOW); // black icon on a dark row
+        assert!(on(0xE00000, 0x0F0F0F) > ICON_PLATE_BELOW); // red YouTube icon on its dark page
+        assert!(on(0xE00000, 0xFFFFFF) > ICON_PLATE_BELOW); // and on white
     }
 }
