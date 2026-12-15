@@ -6,15 +6,27 @@ pub struct Settings {
     pub dim: f32,
     /// Which part of the picture shows: 0 = its top (or left), 1 = its bottom (or right).
     pub at: f32,
-    /// Pages are drawn without the graphics card. Used from the next start.
+    /// Use software rendering and release idle pages sooner, starting next launch.
     pub low_memory: bool,
+    /// Which of [`SEARCH`] looks up what you type.
+    pub search: usize,
+    /// Last time's tabs come back when Aero starts.
+    pub restore: bool,
+    pub block_ads: bool,
 }
+
+/// Search engines: name, and the address the search words go after.
+pub const SEARCH: [(&str, &str); 3] = [
+    ("Google", "https://www.google.com/search?q="),
+    ("DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("Bing", "https://www.bing.com/search?q="),
+];
 
 pub const MAX_DIM: f32 = 0.9;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dim: 0.55, at: 0.5, low_memory: false }
+        Self { dim: 0.55, at: 0.5, low_memory: false, search: 0, restore: true, block_ads: true }
     }
 }
 
@@ -28,6 +40,9 @@ impl Settings {
                 ("dim", Some(n)) => s.dim = n.clamp(0.0, MAX_DIM),
                 ("at", Some(n)) => s.at = n.clamp(0.0, 1.0),
                 ("low_memory", _) => s.low_memory = value.trim() == "true",
+                ("search", _) => s.search = SEARCH.iter().position(|e| e.0 == value.trim()).unwrap_or(0),
+                ("restore", _) => s.restore = value.trim() != "false",
+                ("block_ads", _) => s.block_ads = value.trim() != "false",
                 _ => {}
             }
         }
@@ -35,7 +50,8 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        format!("dim={}\nat={}\nlow_memory={}\n", self.dim, self.at, self.low_memory)
+        let Self { dim, at, low_memory, search, restore, block_ads } = self;
+        format!("dim={dim}\nat={at}\nlow_memory={low_memory}\nsearch={}\nrestore={restore}\nblock_ads={block_ads}\n", SEARCH[*search].0)
     }
 }
 
@@ -45,9 +61,9 @@ mod tests {
 
     #[test]
     fn settings_come_back_and_bad_ones_are_ignored() {
-        let s = Settings { dim: 0.7, at: 0.25, low_memory: true };
+        let s = Settings { dim: 0.7, at: 0.25, low_memory: true, search: 1, restore: false, block_ads: false };
         assert_eq!(Settings::from_text(&s.to_text()), s);
-        assert_eq!(Settings::from_text("dim=NaN\nat=oops\nlow_memory=maybe\nnew=1\njunk"), Settings::default());
-        assert_eq!(Settings::from_text("dim=3\nat=9"), Settings { dim: MAX_DIM, at: 1.0, low_memory: false });
+        assert_eq!(Settings::from_text("dim=NaN\nat=oops\nlow_memory=maybe\nsearch=Nope\nrestore=\nnew=1\njunk"), Settings::default());
+        assert_eq!(Settings::from_text("dim=3\nat=9"), Settings { dim: MAX_DIM, at: 1.0, ..Settings::default() });
     }
 }

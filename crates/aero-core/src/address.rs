@@ -1,9 +1,8 @@
-//! What the search bar does with typed text: open it as an address, or search Google for it.
+//! What the search bar does with typed text: open it as an address, or search for it.
 
-const SEARCH: &str = "https://www.google.com/search?q=";
-
-/// Turns typed text into the URL to open. `None` for blank input.
-pub fn resolve(input: &str) -> Option<String> {
+/// Turns typed text into the URL to open, or `search` (see [`crate::settings::SEARCH`]) with the
+/// text after it. `None` for blank input.
+pub fn resolve(input: &str, search: &str) -> Option<String> {
     let text = input.trim();
     if text.is_empty() {
         return None;
@@ -17,7 +16,7 @@ pub fn resolve(input: &str) -> Option<String> {
         let local = name == "localhost" || name.parse().is_ok_and(|ip: std::net::Ipv4Addr| ip.is_loopback());
         return Some(format!("{}://{text}", if local { "http" } else { "https" }));
     }
-    Some(format!("{SEARCH}{}", encode(text)))
+    Some(format!("{search}{}", encode(text)))
 }
 
 /// "example.com/x", "localhost:3000", "10.0.0.1": a dot or port in the host part, or localhost.
@@ -72,6 +71,12 @@ pub fn keep_end(host: &str, fits: impl Fn(&str) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEARCH: &str = crate::settings::SEARCH[0].1;
+
+    fn resolve(text: &str) -> Option<String> {
+        super::resolve(text, SEARCH)
+    }
 
     #[test]
     fn addresses_open_directly() {

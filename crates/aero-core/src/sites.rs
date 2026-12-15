@@ -25,7 +25,7 @@ impl Sites {
     pub fn visit(&mut self, url: &str) -> bool {
         let host = display_parts(url).0.to_ascii_lowercase();
         let scheme = |u: &str| u.split_once("://").map(|s| s.0.to_owned());
-        if !url.starts_with("http") || !host.contains(['.', ':']) || resolve(&host).and_then(|u| scheme(&u)) != scheme(url) {
+        if !url.starts_with("http") || !host.contains(['.', ':']) || resolve(&host, "").and_then(|u| scheme(&u)) != scheme(url) {
             return false;
         }
         match self.list.iter_mut().find(|s| s.1 == host) {

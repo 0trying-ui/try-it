@@ -5,7 +5,7 @@
 
 use crate::theme::{self as t, rgb};
 use aero_core::address::{display_parts, keep_end};
-use aero_core::settings::{Settings, MAX_DIM};
+use aero_core::settings::{Settings, MAX_DIM, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{TabId, TabStrip};
 use std::collections::HashMap;
@@ -62,6 +62,8 @@ pub struct ChromeState<'a> {
     pub tabs: &'a TabStrip,
     /// Visited sites, to finish their names while typing.
     pub sites: &'a Sites,
+    /// The search engine's name, for the empty search bar.
+    pub search: &'a str,
     /// Your own picture behind the block.
     pub banner: Option<Banner>,
     pub download: Option<Ring>,
@@ -163,23 +165,25 @@ fn block_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> BlockGeo {
 
 /// How wide the address pill is in `room`, the space between the log in button and the window
 /// buttons, and whether the "N blocked" label (this wide) still fits. In a narrow window the
-/// pill shrinks first, then the label goes, so one tab, its + and the back arrow always fit.
+/// pill shrinks first, then the label goes, so one tab, its +, back and reload always fit.
 fn fit_row(room: f32, label: Option<f32>) -> (f32, Option<f32>) {
-    const TABS_AND_BACK: f32 = t::MIN_TAB_W + 34.0 + 44.0;
+    const TABS_AND_BACK: f32 = t::MIN_TAB_W + 34.0 + 44.0 + 30.0;
     let left = |label_w: f32| room - label_w - TABS_AND_BACK;
     let label = label.filter(|w| left(*w) >= 170.0);
     (left(label.unwrap_or(0.0)).clamp(90.0, t::PILL_W), label)
 }
 
-/// Where the page row's parts go in `area`: log in · tabs · ‹ · address · download · N blocked · − □ ×.
+/// Where the page row's parts go in `area`: log in · tabs · ‹ ⟳ · address · download · N blocked · settings − □ ×.
 struct RowGeo {
     row: Rect,
     login: Rect,
     marks: [Pos2; 3],
+    settings: Pos2,
     blocked: Option<Rect>,
     ring: Option<Rect>,
     pill: Rect,
     back: Rect,
+    reload: Rect,
     tabs: Rect,
 }
 
@@ -188,7 +192,8 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     let cy = row.center().y;
     let login = Rect::from_min_size(Pos2::new(row.left() + 10.0, cy - 13.0), login_size(ui, st));
     let marks: [Pos2; 3] = mark_centres(row, 18.0);
-    let buttons_left = marks[0].x - t::BTN_D / 2.0;
+    let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
+    let buttons_left = settings.x - 7.0;
     let ring_w = if st.download.is_some() { 34.0 } else { 0.0 };
     let room = buttons_left - 22.0 - ring_w - (login.right() + 8.0);
     let label_w = st.blocked.as_ref().map(|label| ui.painter().layout_no_wrap(label.clone(), t::regular(12.0), st.palette.dim).size().x + 16.0);
@@ -198,10 +203,13 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     let ring = st.download.map(|_| Rect::from_center_size(Pos2::new(pill_right - 11.0, cy), Vec2::splat(28.0)));
     pill_right -= ring_w;
     let pill = Rect::from_min_size(Pos2::new(pill_right - pill_w, cy - 15.0), Vec2::new(pill_w, 30.0));
-    let back = Rect::from_center_size(Pos2::new(pill.left() - 20.0, cy), Vec2::splat(28.0));
+    let reload = Rect::from_center_size(Pos2::new(pill.left() - 20.0, cy), Vec2::splat(28.0));
+    let back = reload.translate(Vec2::new(-30.0, 0.0));
     let tabs_left = login.right() + 8.0;
-    let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0).max(tabs_left), cy + 14.0));
-    RowGeo { row, login, marks, blocked, ring, pill, back, tabs }
+    // However many tabs there are, some empty row stays to drag the window by (not in a tiny window).
+    let spare = (back.left() - tabs_left - 2.0 * t::MIN_TAB_W - 44.0).clamp(0.0, 48.0);
+    let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0 - spare).max(tabs_left), cy + 14.0));
+    RowGeo { row, login, marks, settings, blocked, ring, pill, back, reload, tabs }
 }
 
 fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
@@ -221,7 +229,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ui.painter().line_segment([g.bar.left_bottom(), g.bar.right_bottom()], Stroke::new(1.0, pal.line));
 
     login_button(ui, g.login, st, out);
-    if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, out) {
+    if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, st.search, out) {
         ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
     settings_button(ui, g.settings, pal, out);
@@ -258,6 +266,8 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     let marks = vec![(Action::Minimize, g.marks[0], 1.0), (Action::ToggleMaximize, g.marks[1], 1.0), (Action::Close, g.marks[2], 1.0)];
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
+    reload_button(ui, g.reload, pal, out);
+    settings_button(ui, g.settings, pal, out);
     tabs_row(ui, g.tabs, g.row, st, out);
     loading_line(ui, g.row, st, 1.0);
 }
@@ -292,8 +302,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
         // outline come in later than the bar itself.
         let text = b.text.translate(Vec2::new(0.0, bar.center().y - b.bar.center().y));
         let faded = pal.faded(bar_alpha.powi(2));
-        text_input(ui, text, input, st.focus_input, 16.0, &faded, st.sites, out);
-        settings_button(ui, b.settings + Vec2::new(0.0, bar.center().y - b.bar.center().y), &faded, out);
+        text_input(ui, text, input, st.focus_input, 16.0, &faded, st.sites, st.search, out);
     }
     if st.focus_input {
         painter.rect_stroke(bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph.gamma_multiply(bar_alpha.powi(3))), StrokeKind::Inside);
@@ -311,6 +320,8 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ];
     window_buttons(ui, marks, st, out);
 
+    settings_button(ui, b.settings.lerp(r.settings, p), pal, out);
+
     let faded = ChromeState { palette: pal.faded(row_alpha), focus_input: false, ..st.clone() };
     ui.data_mut(|d| d.insert_temp(Id::unique("address-editing"), false)); // the search bar has the text box
     if let (Some(rect), Some(label)) = (r.blocked, &st.blocked) {
@@ -318,6 +329,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     }
     address_pill(ui, r.pill, &faded, &mut String::new(), out);
     back_button(ui, r.back, st.can_go_back, &faded.palette, out);
+    reload_button(ui, r.reload, &faded.palette, out);
     tabs_row(ui, mix(b.tabs, r.tabs), band, st, out);
     loading_line(ui, band, st, row_alpha);
 }
@@ -405,20 +417,36 @@ fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>
 pub enum Setting {
     Choose,
     Remove,
+    Import,
     Close,
 }
 
-pub const SETTINGS_W: f32 = 340.0;
+const SETTINGS_W: f32 = 340.0;
 
-/// Aero's settings, in a small window of their own under the block. Changes to `s` show at once.
+fn settings_rect(toolbar: Rect, work_area: Option<Rect>, mut size: Vec2) -> Rect {
+    const GAP: f32 = 8.0;
+    let below = toolbar.bottom() + GAP;
+    let Some(area) = work_area else {
+        return Rect::from_min_size(Pos2::new(toolbar.right() - size.x, below), size);
+    };
+    size = size.min(area.size());
+    let above = toolbar.top() - GAP - size.y;
+    let y = if below + size.y > area.bottom() && above >= area.top() { above } else { below };
+    let x = (toolbar.right() - size.x).clamp(area.left(), area.right() - size.x);
+    let y = y.clamp(area.top(), area.bottom() - size.y);
+    Rect::from_min_size(Pos2::new(x, y), size)
+}
+
+/// Aero's settings, in a small window of their own under the block or the page row. Changes to `s` show at once.
 /// `picture` is the least darkening yours needs, if you have one.
 /// Returns what was clicked, and whether the panel has the keyboard.
-pub fn settings_panel(ctx: &egui::Context, at: Pos2, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
-    let size = Vec2::new(SETTINGS_W, if picture.is_some() { 238.0 } else { 172.0 });
+pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
+    let size = Vec2::new(SETTINGS_W, if picture.is_some() { 400.0 } else { 344.0 });
+    let rect = settings_rect(toolbar, work_area, size);
     let builder = egui::ViewportBuilder::default()
         .with_title("Aero settings")
-        .with_position(at)
-        .with_inner_size(size)
+        .with_position(rect.min)
+        .with_inner_size(rect.size())
         .with_decorations(false)
         .with_transparent(true)
         .with_has_shadow(false)
@@ -446,34 +474,55 @@ pub fn settings_panel(ctx: &egui::Context, at: Pos2, s: &mut Settings, picture: 
         }
         v.widgets.hovered.weak_bg_fill = pal.tile_active;
 
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(18.0)));
-        let ui = &mut ui;
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.spacing_mut().button_padding = Vec2::new(12.0, 6.0);
-        ui.spacing_mut().slider_width = SETTINGS_W - 36.0 - 92.0;
-        let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
-        ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
-        ui.horizontal(|ui| {
-            if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
-                click = Some(Setting::Choose);
-            }
-            if picture && ui.button(text("Remove")).clicked() {
-                click = Some(Setting::Remove);
-            }
-        });
-        if picture {
-            for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 20.0), Sense::hover());
-                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, t::regular(13.0), pal.text);
-                    let slider = ui.add(egui::Slider::new(value, range).show_value(false));
-                    slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.spacing_mut().button_padding = Vec2::new(12.0, 6.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(0.0);
+                let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+                ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
+                        click = Some(Setting::Choose);
+                    }
+                    if picture && ui.button(text("Remove")).clicked() {
+                        click = Some(Setting::Remove);
+                    }
                 });
-            }
-        }
-        ui.add_space(6.0);
-        ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
-        ui.label(text("About 45 MB less. Video and scrolling may be less smooth. Works from the next start.").color(pal.dim));
+                if picture {
+                    for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 20.0), Sense::hover());
+                            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, t::regular(13.0), pal.text);
+                            let slider = ui.add(egui::Slider::new(value, range).show_value(false));
+                            slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Search with").font(t::semibold(13.5)));
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (name, _)) in SEARCH.iter().enumerate() {
+                        let on = s.search == i;
+                        let label = text(name).color(if on { pal.row } else { pal.text });
+                        let b = ui.add(egui::Button::new(label).fill(if on { pal.text } else { pal.tile }));
+                        b.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
+                        if b.clicked() {
+                            s.search = i;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.checkbox(&mut s.restore, egui::RichText::new("Open last time's tabs at start").font(t::semibold(13.5)));
+                ui.checkbox(&mut s.block_ads, egui::RichText::new("Block ads and trackers").font(t::semibold(13.5)));
+                ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
+                ui.label(text("After restart, older tabs reload after 5 minutes away. Unsaved edits may be lost. Video and scrolling may be less smooth.").color(pal.dim));
+                ui.add_space(6.0);
+                if ui.button(text("Import passwords from Firefox…")).clicked() {
+                    click = Some(Setting::Import);
+                }
+            });
+        });
         (click, focused)
     })
 }
@@ -581,6 +630,23 @@ fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut 
     }
 }
 
+fn reload_button(ui: &mut Ui, r: Rect, pal: &t::Palette, out: &mut Vec<Action>) {
+    let resp = ui.interact(r, Id::unique("reload"), Sense::click()).on_hover_text("Reload");
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 8, pal.hover);
+    }
+    let s = Stroke::new(1.5, if resp.hovered() { pal.text } else { pal.glyph });
+    // Most of a circle, clockwise, ending at the top right in an arrowhead.
+    let at = |deg: f32| r.center() + Vec2::angled(deg.to_radians()) * 5.5;
+    ui.painter().add(egui::Shape::line((0..=24).map(|i| at(10.0 + i as f32 * 12.5)).collect(), s));
+    let tip = at(310.0) + Vec2::new(1.2, 0.9);
+    ui.painter().line_segment([tip, tip - Vec2::new(4.2, 0.0)], s);
+    ui.painter().line_segment([tip, tip - Vec2::new(0.0, 4.2)], s);
+    if resp.clicked() {
+        out.push(Action::Reload);
+    }
+}
+
 /// Centres of `N` window-button marks, right-aligned `margin` in from `bar`'s right edge.
 fn mark_centres<const N: usize>(bar: Rect, margin: f32) -> [Pos2; N] {
     let w = N as f32 * t::BTN_D + (N as f32 - 1.0) * t::BTN_GAP;
@@ -615,13 +681,13 @@ fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action
 }
 
 /// A frameless one-line text box. Enter sends `Action::Go`. Returns whether it has focus.
-fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, pal: &t::Palette, sites: &Sites, out: &mut Vec<Action>) -> bool {
+fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, pal: &t::Palette, sites: &Sites, search: &str, out: &mut Vec<Action>) -> bool {
     let edit = TextEdit::singleline(input)
         .id(Id::unique("address-input"))
         .frame(egui::Frame::NONE)
         .font(t::regular(size))
         .text_color(pal.text)
-        .hint_text("Search Google or type a URL")
+        .hint_text(format!("Search {search} or type a URL"))
         .align(Align2::LEFT_CENTER)
         .desired_width(r.width());
     // Cursor and selection in the row's own ink: white on dark rows, black on light ones.
@@ -724,7 +790,7 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
     let editing_id = Id::unique("address-editing");
     let mut editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     let url = st.tabs.active().map(|t| t.url.as_str()).unwrap_or("");
-    let resp = ui.interact(r, Id::unique("address-pill"), Sense::click()).on_hover_cursor(CursorIcon::Text);
+    let resp = ui.interact(r, Id::unique("address-pill"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
     if (resp.clicked() || st.focus_input) && !editing {
         editing = true;
         *input = url.to_owned();
@@ -733,7 +799,7 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
 
     let text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), r.max - Vec2::new(12.0, 0.0));
     if editing {
-        let focused = text_input(ui, text_r, input, resp.clicked() || st.focus_input, 13.5, pal, st.sites, out);
+        let focused = text_input(ui, text_r, input, resp.clicked() || st.focus_input, 13.5, pal, st.sites, st.search, out);
         if focused {
             ui.painter().rect_stroke(r, 10, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
         } else if !resp.clicked() && !st.focus_input {
@@ -893,8 +959,10 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
             continue; // scrolled out of view
         }
         let active = tabs.is_active(tab.id);
-        let resp = ui.interact(hit, Id::unique(("tab", tab.id)), Sense::click());
-        let hovered = resp.hovered();
+        // Takes drags too, so only the empty row moves the window.
+        let resp = ui.interact(hit, Id::unique(("tab", tab.id)), Sense::click_and_drag());
+        // By place, not `resp.hovered()`: that ends over the × on top, which would hide it, and flicker.
+        let hovered = ui.rect_contains_pointer(hit);
 
         if hovered && !active {
             p.rect_filled(r, 9, pal.hover);
@@ -921,7 +989,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         let mut x_clicked = false;
         if show_x {
             let xr = ui
-                .interact(x_rect.intersect(view), Id::unique(("tab-close", tab.id)), Sense::click())
+                .interact(x_rect.intersect(view), Id::unique(("tab-close", tab.id)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if xr.hovered() {
                 p.rect_filled(x_rect, 5, pal.hover);
@@ -971,7 +1039,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     let plus_left = (view.left() + content_w).min(view.right()) + gap;
     let plus = Rect::from_min_size(Pos2::new(plus_left, inner.top()), Vec2::new(plus_w, inner.height()));
     let pr = ui
-        .interact(plus, Id::unique("new-tab"), Sense::click())
+        .interact(plus, Id::unique("new-tab"), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     if pr.hovered() {
@@ -1064,6 +1132,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_stay_on_the_current_monitor() {
+        let work_area = Rect::from_min_max(Pos2::new(-1200.0, 0.0), Pos2::new(0.0, 720.0));
+        let size = Vec2::new(340.0, 420.0);
+        let toolbar = Rect::from_min_max(Pos2::new(-1180.0, 640.0), Pos2::new(-900.0, 680.0));
+        let above = settings_rect(toolbar, Some(work_area), size);
+        assert_eq!(above.min, Pos2::new(-1200.0, 212.0));
+        assert!(work_area.contains_rect(above));
+
+        let toolbar = toolbar.translate(Vec2::new(0.0, -600.0));
+        let below = settings_rect(toolbar, Some(work_area), size);
+        assert_eq!(below.min, Pos2::new(-1200.0, 88.0));
+
+        let short_area = Rect::from_min_size(work_area.min, Vec2::new(1200.0, 300.0));
+        let short = settings_rect(toolbar, Some(short_area), size);
+        assert_eq!(short.height(), short_area.height());
+        assert!(short_area.contains_rect(short));
+    }
+
+    #[test]
     fn a_picture_fills_the_block_without_stretching() {
         let area = Vec2::new(600.0, 100.0);
         // A square picture: full width, a sixth of its height, from the top, middle or bottom.
@@ -1076,13 +1163,76 @@ mod tests {
         assert!((r.width() - 0.5).abs() < 1e-5 && (r.right() - 1.0).abs() < 1e-5 && r.height() == 1.0);
     }
 
+    /// Draws a page row with two tabs, frame after frame, with the mouse at each place in turn.
+    /// Returns what was drawn and asked for in each frame.
+    fn mouse_over_row(places: &[(f32, bool)]) -> Vec<(String, Vec<Action>)> {
+        let ctx = egui::Context::default();
+        t::install_fonts(&ctx);
+        let mut tabs = TabStrip::new();
+        tabs.open("One", "https://one.example/");
+        tabs.activate(tabs.tabs()[0].id);
+        let sites = Sites::default();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 600.0));
+        let st = ChromeState {
+            tabs: &tabs,
+            sites: &sites,
+            search: "Google",
+            banner: None,
+            download: None,
+            secure: None,
+            window_focused: true,
+            page: 1.0,
+            growing: false,
+            focus_input: false,
+            find: None,
+            can_go_back: false,
+            palette: t::Palette::on(rgb(t::STRIP_FILL)),
+            blocked: None,
+            loading: None,
+            avatar: None,
+            icons: HashMap::new(),
+        };
+        let mut down = false;
+        let mut frames = Vec::new();
+        for (i, &(x, press)) in places.iter().enumerate() {
+            let pos = Pos2::new(x, t::ROW_H / 2.0);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if press != down {
+                down = press;
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: press, modifiers: Default::default() });
+            }
+            let raw = egui::RawInput { screen_rect: Some(area), time: Some(i as f64), events, ..Default::default() };
+            let mut out = Vec::new();
+            let drawn = ctx.run_ui(raw, |ui| show(ui, area, &st, &mut String::new(), &mut out));
+            frames.push((format!("{:?}", drawn.shapes), out));
+        }
+        frames
+    }
+
+    #[test]
+    fn tab_stays_still_under_the_mouse() {
+        // The second tab's ×: everywhere along the tab, two frames in a row must look the same.
+        for x in (90..480).step_by(5) {
+            let frames = mouse_over_row(&[(x as f32, false); 8]);
+            assert!(frames[4].0 == frames[5].0 && frames[5].0 == frames[6].0 && frames[6].0 == frames[7].0, "flickers at {x}");
+        }
+    }
+
+    #[test]
+    fn only_the_empty_part_of_the_row_drags_the_window() {
+        let drags = |x: f32| mouse_over_row(&[(x, false), (x, false), (x, true), (x + 20.0, true), (x + 30.0, true)]).iter().any(|f| f.1.contains(&Action::StartDrag));
+        assert!(drags(600.0), "empty row");
+        assert!(!drags(120.0), "a tab");
+        assert!(!drags(900.0), "the address");
+    }
+
     #[test]
     fn narrow_row_keeps_room_for_a_tab() {
         assert_eq!(fit_row(1200.0, Some(80.0)), (t::PILL_W, Some(80.0)));
-        assert_eq!(fit_row(400.0, Some(80.0)), (212.0, None)); // the label goes before the address gets tiny
+        assert_eq!(fit_row(400.0, Some(80.0)), (182.0, None)); // the label goes before the address gets tiny
         // The smallest window, with a wide profile button and a download running.
-        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 34.0;
+        let smallest = t::PAGE_MIN[0] - 90.0 - 100.0 - 36.0 - 34.0;
         let (pill, label) = fit_row(smallest, Some(80.0));
-        assert!(label.is_none() && pill + t::MIN_TAB_W + 34.0 + 44.0 <= smallest, "{pill}");
+        assert!(label.is_none() && pill + t::MIN_TAB_W + 34.0 + 44.0 + 30.0 <= smallest, "{pill}");
     }
 }

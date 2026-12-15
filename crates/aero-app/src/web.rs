@@ -152,6 +152,21 @@ mod imp {
     /// it loads again when you come back) after the longer time. Pages playing sound are kept.
     const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
     const DISCARD_AFTER: Duration = Duration::from_secs(30 * 60);
+    const LOW_MEMORY_SUSPEND: Duration = Duration::from_secs(60);
+    const LOW_MEMORY_DISCARD: Duration = Duration::from_secs(5 * 60);
+
+    fn discard_after(low_memory: bool, most_recent: bool) -> Duration {
+        if low_memory && !most_recent { LOW_MEMORY_DISCARD } else { DISCARD_AFTER }
+    }
+
+    #[test]
+    fn only_older_background_pages_expire_early_in_low_memory_mode() {
+        assert_eq!(discard_after(true, false), Duration::from_secs(300));
+        assert_eq!(discard_after(true, true), Duration::from_secs(1800));
+        assert_eq!(discard_after(false, false), Duration::from_secs(1800));
+        assert_eq!(discard_after(false, true), Duration::from_secs(1800));
+    }
+
     /// A new page is shown this long after its content starts arriving (or sooner, once it's
     /// fully parsed): long enough to skip the blank white flash, short enough on slow sites.
     const SHOW_AFTER: Duration = Duration::from_millis(350);
@@ -183,6 +198,9 @@ mod imp {
       if (c) return c;
       if (s.backgroundImage !== 'none') return null;
     }
+    // Over the body's margin: its background fills the whole page.
+    const body = rgb(getComputedStyle(document.body).backgroundColor);
+    if (body) return body;
     const dark = matchMedia('(prefers-color-scheme: dark)').matches &&
       /dark/.test(scheme());
     return dark ? '18,18,18' : '255,255,255';
@@ -362,6 +380,8 @@ mod imp {
         bounds: Option<PxRect>,
         hidden_since: Instant,
         suspended: bool,
+        /// The global blocking setting changed since this page was loaded.
+        reload_for_blocking: bool,
         /// The address and problem of the Aero page now showing instead of the site.
         problem: Option<(String, Problem)>,
     }
@@ -422,7 +442,7 @@ mod imp {
         /// Starts the engine before the first page is asked for (while the user types), so
         /// that page opens sooner. Until then Aero runs no engine at all.
         pub fn warm_up(&mut self) {
-            if matches!(self.env, Env::Off) {
+            if !self.low_memory && matches!(self.env, Env::Off) {
                 self.start_env();
             }
         }
@@ -456,7 +476,9 @@ mod imp {
             if let Some(v) = self.views.get_mut(&tab) {
                 v.problem = None;
                 unsafe {
-                    let _ = v.webview.Navigate(&HSTRING::from(url));
+                    if v.webview.Navigate(&HSTRING::from(url)).is_ok() {
+                        v.reload_for_blocking = false;
+                    }
                     let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                 }
                 return;
@@ -528,6 +550,7 @@ mod imp {
                 bounds: None,
                 hidden_since: Instant::now(),
                 suspended: false,
+                reload_for_blocking: false,
                 problem: None,
             };
             self.views.insert(tab, view);
@@ -574,15 +597,28 @@ mod imp {
             }
             let now = Instant::now();
             let active = active.map(|a| a.0);
+            // Keep one recently used background page available for quick switching.
+            let recent = if self.low_memory {
+                self.views.iter()
+                    .filter(|(id, _)| Some(**id) != active && !self.closing.contains(*id))
+                    .max_by_key(|(_, view)| view.hidden_since)
+                    .map(|(&id, _)| id)
+            } else {
+                None
+            };
+            let suspend_after = if self.low_memory { LOW_MEMORY_SUSPEND } else { SUSPEND_AFTER };
             let mut discard = Vec::new();
             for (&tab, v) in self.views.iter_mut() {
                 v.ready |= v.content_at.is_some_and(|t| t.elapsed() >= SHOW_AFTER);
                 unsafe {
-                    if visible && active == Some(tab) && v.ready {
-                        if v.bounds != Some(rect) {
-                            let r = RECT { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h };
+                    if visible && active == Some(tab) {
+                        // Until it's ready the page is drawn just below the window, out of sight. Hidden
+                        // pages aren't drawn at all, so it would only start once it was shown.
+                        let at = if v.ready { rect } else { PxRect { y: rect.y + rect.h, ..rect } };
+                        if v.bounds != Some(at) {
+                            let r = RECT { left: at.x, top: at.y, right: at.x + at.w, bottom: at.y + at.h };
                             let _ = v.controller.SetBounds(r);
-                            v.bounds = Some(rect);
+                            v.bounds = Some(at);
                         }
                         if !v.shown {
                             if v.suspended {
@@ -595,6 +631,9 @@ mod imp {
                             let _ = v.controller.SetIsVisible(true);
                             let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                             v.shown = true;
+                        }
+                        if std::mem::take(&mut v.reload_for_blocking) && v.problem.is_none() {
+                            let _ = v.webview.Reload();
                         }
                         v.hidden_since = now;
                         continue;
@@ -616,14 +655,18 @@ mod imp {
                     }
                     // Aero draws nothing while you only read, but sleeping is decided here.
                     self.shared.ctx.request_repaint_after(Duration::from_secs(60));
-                    if hidden > SUSPEND_AFTER && !v.suspended && !downloading && !playing_audio(&v.webview) {
-                        if let Ok(w3) = v.webview.cast::<ICoreWebView2_3>() {
-                            let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                            v.suspended = w3.TrySuspend(&done).is_ok();
-                        }
+                    let discard_after = discard_after(self.low_memory, recent == Some(tab));
+                    if hidden < suspend_after || (v.suspended && hidden < discard_after) {
+                        continue;
                     }
-                    if hidden > DISCARD_AFTER && !downloading && !playing_audio(&v.webview) {
+                    if downloading || playing_audio(&v.webview) {
+                        continue;
+                    }
+                    if hidden >= discard_after {
                         discard.push(tab);
+                    } else if let Ok(w3) = v.webview.cast::<ICoreWebView2_3>() {
+                        let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                        v.suspended = w3.TrySuspend(&done).is_ok();
                     }
                 }
             }
@@ -631,6 +674,12 @@ mod imp {
                 if let Some(v) = self.views.remove(&tab) {
                     let _ = unsafe { v.controller.Close() };
                 }
+            }
+            if self.low_memory && matches!(self.env, Env::Ready(_))
+                && self.views.is_empty() && self.pending.is_empty() && self.starting.is_empty()
+                && self.popups.is_empty() && self.shared.downloads.borrow().is_empty()
+            {
+                self.env = Env::Off;
             }
         }
 
@@ -887,10 +936,12 @@ mod imp {
 
         pub fn reload(&mut self, tab: TabId) {
             let retry = self.views.get(&tab).and_then(|v| v.problem.as_ref().map(|p| p.0.clone()));
-            match (retry, self.views.get(&tab)) {
+            match (retry, self.views.get_mut(&tab)) {
                 (Some(url), _) => self.navigate(self.parent, tab, &url),
                 (None, Some(v)) => {
-                    let _ = unsafe { v.webview.Reload() };
+                    if unsafe { v.webview.Reload() }.is_ok() {
+                        v.reload_for_blocking = false;
+                    }
                 }
                 _ => {}
             }
@@ -898,6 +949,17 @@ mod imp {
 
         pub fn blocking_off(&self, url: &str) -> bool {
             self.shared.blocker.borrow().is_off(url)
+        }
+
+        /// Changes blocking for all requests. Loaded pages refresh when they are shown.
+        pub fn set_blocking(&mut self, on: bool) {
+            let mut blocker = self.shared.blocker.borrow_mut();
+            if blocker.on != on {
+                blocker.on = on;
+                for view in self.views.values_mut() {
+                    view.reload_for_blocking = true;
+                }
+            }
         }
 
         /// Turns the ad blocker off for the tab's site (or back on) and reloads the page.
@@ -1340,6 +1402,7 @@ mod imp_stub {
             false
         }
         pub fn toggle_blocking(&mut self, _tab: TabId, _url: &str) {}
+        pub fn set_blocking(&mut self, _on: bool) {}
     }
 }
 #[cfg(not(windows))]

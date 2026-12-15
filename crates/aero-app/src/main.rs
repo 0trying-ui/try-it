@@ -13,7 +13,7 @@ mod web;
 use aero_core::address;
 use aero_core::logins::{self, Login};
 use aero_core::session;
-use aero_core::settings::Settings;
+use aero_core::settings::{Settings, SEARCH};
 use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
 use chrome::{Action, Banner, ChromeState, Pick, Ring, Setting};
@@ -42,8 +42,12 @@ struct Aero {
     settings: Settings,
     /// When the settings were opened, while they are.
     settings_open: Option<Instant>,
+    /// The settings have had the keyboard since they were opened.
+    settings_used: bool,
     /// "Choose picture…" was clicked; done next frame, like `import`.
     choose_banner: bool,
+    /// The window is being dragged; the page gets the keyboard back afterwards.
+    dragging: bool,
     /// Your own picture behind the block, and the least darkening it needs.
     banner: Option<(egui::TextureHandle, f32)>,
     /// Aero's own window, which the pages are placed inside (Windows HWND; 0 elsewhere).
@@ -123,6 +127,7 @@ impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings = Settings::from_text(&std::fs::read_to_string(settings_file()).unwrap_or_default());
+        let saved = if demo { String::new() } else { std::fs::read_to_string(session_file()).unwrap_or_default() };
         let mut tabs = TabStrip::new();
         if demo {
             // Same tabs as the design mockup; used for screenshots.
@@ -132,11 +137,10 @@ impl Aero {
             tabs.open("Recipe: miso ramen", "");
             tabs.open("Hacker News", "");
             tabs.activate(first);
-        } else {
+        } else if settings.restore {
             // Last time's tabs come back, with the new tab last and active, so Aero starts as the
             // small block. Their pages load when you open them.
             let blank = tabs.active().unwrap().id;
-            let saved = std::fs::read_to_string(session_file()).unwrap_or_default();
             for (url, title) in session::from_text(&saved) {
                 let title = if title.trim().is_empty() { address::display_parts(&url).0 } else { title };
                 tabs.open(&title, &url);
@@ -151,6 +155,8 @@ impl Aero {
                 pages.entry(tab.id).or_default().icon = icon_texture(&cc.egui_ctx, &png);
             }
         }
+        let mut web = Web::new(&cc.egui_ctx, settings.low_memory);
+        web.set_blocking(settings.block_ads);
         Self {
             tabs,
             window_styled: false,
@@ -161,10 +167,12 @@ impl Aero {
             downloads: Vec::new(),
             offer: None,
             import: false,
-            web: Web::new(&cc.egui_ctx, settings.low_memory),
+            web,
             settings,
             settings_open: None,
+            settings_used: false,
             choose_banner: false,
+            dragging: false,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
             hwnd: 0,
             layout_page: false,
@@ -172,7 +180,7 @@ impl Aero {
             pages,
             page_window: None,
             remember: !demo,
-            saved: String::new(),
+            saved,
             saved_at: Instant::now(),
             avatar: std::fs::read(avatar_file()).ok().and_then(|b| avatar_texture(&cc.egui_ctx, &b)),
             avatar_url: String::new(),
@@ -200,7 +208,10 @@ impl Aero {
             }
             Action::Settings => match self.settings_open {
                 Some(_) => self.close_settings(),
-                None => self.settings_open = Some(Instant::now()),
+                None => {
+                    self.settings_open = Some(Instant::now());
+                    self.settings_used = false;
+                }
             },
             Action::Downloads => {
                 if let Some(bad) = self.downloads.iter().find(|d| d.done == Some(false)) {
@@ -211,7 +222,12 @@ impl Aero {
                 }
                 self.downloads.retain(|d| d.done.is_none());
             }
-            Action::StartDrag => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
+            Action::StartDrag => {
+                // Ignored unless Aero's own window has the keyboard, which a page usually has.
+                platform::take_keyboard(self.hwnd);
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                self.dragging = true;
+            }
             Action::ActivateTab(id) => {
                 self.tabs.activate(id);
                 self.input.clear();
@@ -259,7 +275,7 @@ impl Aero {
                 }
             }
             Action::Go(text) => {
-                if let (Some(url), Some(id)) = (address::resolve(&text), active) {
+                if let (Some(url), Some(id)) = (address::resolve(&text, SEARCH[self.settings.search].1), active) {
                     self.open(id, &url);
                 }
             }
@@ -357,19 +373,33 @@ impl Aero {
         }
     }
 
-    /// The settings, under the right end of the block while they're open.
+    /// The settings, under the right end of the block or the page row while they're open.
     fn show_settings(&mut self, ctx: &egui::Context) {
         let (Some(since), Some(window)) = (self.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
-        let block = Pos2::new(window.center().x + theme::BLOCK_W / 2.0, window.top() + theme::PAD + theme::BAR_H + theme::STRIP_H);
-        let at = block + Vec2::new(-chrome::SETTINGS_W, 8.0);
+        let toolbar = if self.layout_page {
+            Rect::from_min_max(window.min, Pos2::new(window.right() - 8.0, window.top() + theme::ROW_H))
+        } else {
+            Rect::from_min_size(
+                Pos2::new(window.center().x - theme::BLOCK_W / 2.0, window.top() + theme::PAD),
+                Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H),
+            )
+        };
+        let work_area = platform::work_area(self.hwnd, ctx.pixels_per_point())
+            .or_else(|| ctx.input(|i| i.viewport().monitor_size.map(|size| Rect::from_min_size(Pos2::ZERO, size))));
         if since.elapsed() < Duration::from_millis(600) {
             ctx.request_repaint(); // its window isn't ready for the first frames
         }
         let before = self.settings.clone();
-        let (click, focused) = chrome::settings_panel(ctx, at, &mut self.settings, self.banner.as_ref().map(|b| b.1));
+        let (click, focused) = chrome::settings_panel(ctx, toolbar, work_area, &mut self.settings, self.banner.as_ref().map(|b| b.1));
         if self.settings != before {
             ctx.request_repaint(); // the block shows the change at once
         }
+        if self.settings.block_ads != before.block_ads {
+            self.web.set_blocking(self.settings.block_ads);
+        }
+        self.settings_used |= focused;
+        // Clicked on the page: it has the keyboard now, and the mouse isn't over Aero's row.
+        let on_page = self.layout_page && self.settings_used && !focused && ctx.input(|i| i.pointer.latest_pos()).is_none();
         match click {
             Some(Setting::Choose) => {
                 self.choose_banner = true;
@@ -383,12 +413,17 @@ impl Aero {
                     ctx.request_repaint();
                 }
             },
+            Some(Setting::Import) => {
+                self.import = true;
+                self.close_settings();
+                ctx.request_repaint();
+            }
             Some(Setting::Close) => {
                 self.close_settings();
                 platform::to_front(self.hwnd);
             }
             // Gone once you go to another program.
-            None if since.elapsed() > Duration::from_millis(500) && !focused && !platform::is_foreground(self.hwnd) => self.close_settings(),
+            None if since.elapsed() > Duration::from_millis(500) && !focused && (on_page || !platform::is_foreground(self.hwnd)) => self.close_settings(),
             None => {}
         }
     }
@@ -408,6 +443,7 @@ impl Aero {
         }
         self.banner = Some(texture);
         self.settings_open = Some(Instant::now()); // back to adjust it
+        self.settings_used = false;
     }
 
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
@@ -664,18 +700,37 @@ impl Aero {
             return;
         }
         self.saved_at = Instant::now();
-        let text = session::to_text(&self.tabs);
-        if text != self.saved {
-            if let Err(e) = blocker::write_atomic(&session_file(), text.as_bytes()) {
-                eprintln!("aero: couldn't save tabs: {e}");
-            }
-            self.saved = text;
+        if let Err(e) = save_tabs(&session_file(), &self.tabs, &mut self.saved) {
+            eprintln!("aero: couldn't save tabs: {e}");
         }
     }
 }
 
 fn settings_file() -> std::path::PathBuf {
     web::data_dir().join("settings.txt")
+}
+
+fn save_tabs(path: &std::path::Path, tabs: &TabStrip, saved: &mut String) -> std::io::Result<()> {
+    let text = session::to_text(tabs);
+    if text != *saved {
+        blocker::write_atomic(path, text.as_bytes())?;
+        *saved = text;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn empty_session_replaces_previous_tabs() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("aero-session-test-{}.txt", std::process::id()));
+    let mut saved = String::from("https://example.com/\tExample\n");
+    std::fs::write(&path, &saved)?;
+    let result = save_tabs(&path, &TabStrip::new(), &mut saved)
+        .and_then(|()| std::fs::read_to_string(&path));
+    std::fs::remove_file(&path)?;
+    assert_eq!(result?, "");
+    assert!(saved.is_empty());
+    Ok(())
 }
 
 fn banner_file() -> std::path::PathBuf {
@@ -802,6 +857,12 @@ impl eframe::App for Aero {
         if std::mem::take(&mut self.import) {
             import_logins(self.hwnd);
         }
+        if self.dragging && !ctx.input(|i| i.pointer.any_down()) {
+            self.dragging = false;
+            if let (true, Some(tab)) = (self.layout_page, self.tabs.active()) {
+                self.web.focus(tab.id);
+            }
+        }
         if std::mem::take(&mut self.choose_banner) {
             self.pick_banner(&ctx);
         }
@@ -817,6 +878,7 @@ impl eframe::App for Aero {
         let active = self.tabs.active().map(|t| (t.id, t.url.clone()));
         let page = active.as_ref().and_then(|(id, _)| self.pages.get(id));
         let blocked = match (&active, page) {
+            _ if !self.settings.block_ads => None,
             (Some((_, url)), _) if self.web.blocking_off(url) => Some("Blocking off".to_owned()),
             (_, Some(p)) if p.blocked > 0 => Some(format!("{} blocked", p.blocked)),
             _ => None,
@@ -824,6 +886,7 @@ impl eframe::App for Aero {
         let state = ChromeState {
             tabs: &self.tabs,
             sites: &self.sites,
+            search: SEARCH[self.settings.search].0,
             banner: self.banner.as_ref().map(|(t, least)| Banner { texture: t.id(), size: t.resolution_vec2(), dim: self.settings.dim.max(*least), at: self.settings.at }),
             download: self.ring(),
             window_focused: focused,
@@ -868,8 +931,8 @@ impl eframe::App for Aero {
             self.offer = None;
         }
         self.show_offer(&ctx);
-        if self.layout_page {
-            self.close_settings(); // they belong to the block
+        if self.grow.is_some() {
+            self.close_settings(); // the place they hang from is moving
         }
         self.show_settings(&ctx);
         self.save_session(false);

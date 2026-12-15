@@ -47,6 +47,30 @@ pub fn hwnd(_frame: &eframe::Frame) -> isize {
     0
 }
 
+/// The usable part of Aero's current monitor, in egui screen coordinates.
+#[cfg(windows)]
+pub fn work_area(hwnd: isize, pixels_per_point: f32) -> Option<eframe::egui::Rect> {
+    use eframe::egui::{pos2, Rect};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+
+    if hwnd == 0 {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let area = info.rcWork;
+    let point = |x, y| pos2(x as f32 / pixels_per_point, y as f32 / pixels_per_point);
+    Some(Rect::from_min_max(point(area.left, area.top), point(area.right, area.bottom)))
+}
+
+#[cfg(not(windows))]
+pub fn work_area(_hwnd: isize, _pixels_per_point: f32) -> Option<eframe::egui::Rect> {
+    None
+}
+
 /// Whether Aero is the window in front. egui alone says "not focused" while a page
 /// (WebView2's child window) has the keyboard, which would grey out the window buttons.
 #[cfg(windows)]

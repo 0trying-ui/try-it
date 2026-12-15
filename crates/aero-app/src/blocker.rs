@@ -24,6 +24,8 @@ const OFF_FILE: &str = "off-sites.txt";
 
 pub struct Blocker {
     engine: Option<Engine>,
+    /// Off for every site when false.
+    pub on: bool,
     /// Sites where the user turned blocking off.
     off: HashSet<String>,
     dir: PathBuf,
@@ -34,7 +36,7 @@ impl Blocker {
         let off = fs::read_to_string(dir.join(OFF_FILE))
             .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        Self { engine: None, off, dir }
+        Self { engine: None, on: true, off, dir }
     }
 
     /// Takes an engine made by [`load_in_background`].
@@ -65,7 +67,7 @@ impl Blocker {
     /// `kind` is an adblock request type: "script", "image", "subdocument", "xmlhttprequest"...
     pub fn should_block(&self, url: &str, page_url: &str, kind: &str) -> bool {
         let Some(engine) = &self.engine else { return false };
-        if self.is_off(page_url) {
+        if !self.on || self.is_off(page_url) {
             return false;
         }
         Request::new(url, page_url, kind, "get").is_ok_and(|r| engine.check_network_request(&r).should_block())
@@ -75,7 +77,7 @@ impl Blocker {
     /// site; `classes` and `ids` are the ones found on the page, for the general rules.
     pub fn cosmetic_css(&self, page_url: &str, classes: &[&str], ids: &[&str], first: bool) -> String {
         let Some(engine) = &self.engine else { return String::new() };
-        if self.is_off(page_url) {
+        if !self.on || self.is_off(page_url) {
             return String::new();
         }
         let res = engine.url_cosmetic_resources(page_url);
@@ -192,5 +194,16 @@ mod tests {
         assert!(b.cosmetic_css(page, &["cookie-banner"], &[], true).is_empty());
         assert!(!b.toggle(page));
         let _ = fs::remove_dir_all(&b.dir);
+    }
+
+    #[test]
+    fn global_switch_controls_network_and_cosmetic_rules() {
+        let mut b = blocker("||ads.example.net^\n##.cookie-banner");
+        let page = "https://news.example.com/story";
+        for on in [true, false, true] {
+            b.on = on;
+            assert_eq!(b.should_block("https://ads.example.net/a.js", page, "script"), on);
+            assert_eq!(b.cosmetic_css(page, &["cookie-banner"], &[], true).contains(".cookie-banner"), on);
+        }
     }
 }
