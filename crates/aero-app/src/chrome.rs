@@ -37,6 +37,8 @@ pub enum Action {
     Extensions,
     /// Open the saved passwords, or close them.
     Passwords,
+    /// Open an extension's panel beside the page, or close it.
+    Side,
     StartDrag,
     ActivateTab(TabId),
     /// The tab was dragged out of the row: it gets a window of its own.
@@ -115,6 +117,8 @@ pub struct ChromeState<'a> {
     /// Each tab's site icon, where there is one; the others get a letter tile.
     /// With how light each icon is (0–1).
     pub icons: HashMap<TabId, (egui::TextureId, f32)>,
+    /// An extension with a side panel: its name and picture, and whether the panel is open here.
+    pub side: Option<(&'a str, Option<egui::TextureId>, bool)>,
 }
 
 /// Your own picture behind the block, and how to show it (see [`Settings`]).
@@ -206,6 +210,7 @@ struct RowGeo {
     settings: Pos2,
     extensions: Pos2,
     passwords: Pos2,
+    side: Option<Rect>,
     blocked: Option<Rect>,
     ring: Option<Rect>,
     pill: Rect,
@@ -222,7 +227,8 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let passwords = extensions - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let buttons_left = passwords.x - 8.0;
+    let side = st.side.map(|_| Rect::from_center_size(passwords - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0), Vec2::splat(28.0)));
+    let buttons_left = side.map_or(passwords.x - 8.0, |s| s.left() + 4.0);
     let ring_w = if st.download.is_some() { 34.0 } else { 0.0 };
     let room = buttons_left - 22.0 - ring_w - (login.right() + 8.0);
     let label_w = st.blocked.as_ref().map(|label| ui.painter().layout_no_wrap(label.clone(), t::regular(12.0), st.palette.dim).size().x + 16.0);
@@ -238,7 +244,7 @@ fn row_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> RowGeo {
     // However many tabs there are, some empty row stays to drag the window by (not in a tiny window).
     let spare = (back.left() - tabs_left - 2.0 * t::MIN_TAB_W - 44.0).clamp(0.0, 48.0);
     let tabs = Rect::from_min_max(Pos2::new(tabs_left, cy - 14.0), Pos2::new((back.left() - 10.0 - spare).max(tabs_left), cy + 14.0));
-    RowGeo { row, login, marks, settings, extensions, passwords, blocked, ring, pill, back, reload, tabs }
+    RowGeo { row, login, marks, settings, extensions, passwords, side, blocked, ring, pill, back, reload, tabs }
 }
 
 fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out: &mut Vec<Action>) {
@@ -298,6 +304,9 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     window_buttons(ui, marks, st, out);
     back_button(ui, g.back, st.can_go_back, pal, out);
     reload_button(ui, g.reload, pal, out);
+    if let (Some(r), Some((name, icon, open))) = (g.side, st.side) {
+        side_button(ui, r, name, icon, open, pal, out);
+    }
     passwords_button(ui, g.passwords, pal, out);
     extensions_button(ui, g.extensions, pal, out);
     settings_button(ui, g.settings, pal, out);
@@ -446,6 +455,34 @@ fn settings_button(ui: &mut Ui, c: Pos2, pal: &t::Palette, out: &mut Vec<Action>
     if resp.clicked() {
         out.push(Action::Settings);
     }
+}
+
+/// Opens an extension's side panel: its own picture, lit while the panel is open.
+fn side_button(ui: &mut Ui, r: Rect, name: &str, icon: Option<egui::TextureId>, open: bool, pal: &t::Palette, out: &mut Vec<Action>) {
+    let resp = ui.interact(r, uid("side"), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{name} (Ctrl+E)"));
+    if open || resp.hovered() {
+        ui.painter().rect_filled(r, 8, pal.hover);
+    }
+    match icon {
+        Some(icon) => {
+            ui.painter().image(icon, r.shrink(5.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, name.chars().next().unwrap_or('E'), t::semibold(13.0), pal.text);
+        }
+    }
+    if resp.clicked() {
+        out.push(Action::Side);
+    }
+}
+
+/// The edge between the page and a side panel. Returns how far it was dragged, and whether it was let go.
+pub fn side_edge(ui: &mut Ui, r: Rect, pal: &t::Palette) -> (f32, bool) {
+    let resp = ui.interact(r, uid("side-edge"), Sense::drag()).on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+    let held = resp.hovered() || resp.dragged();
+    ui.painter().rect_filled(Rect::from_center_size(r.center(), Vec2::new(if held { 2.0 } else { 1.0 }, r.height())), 0, if held { pal.glyph } else { pal.line });
+    (resp.drag_delta().x, resp.drag_stopped())
 }
 
 /// A key, for the saved passwords, in the same thin line.
@@ -1431,6 +1468,9 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         if i.consume_key(Modifiers::COMMAND, Key::L) {
             out.push(Action::FocusAddress);
         }
+        if i.consume_key(Modifiers::COMMAND, Key::E) {
+            out.push(Action::Side);
+        }
         if i.consume_key(Modifiers::COMMAND, Key::F) {
             out.push(Action::Find);
         }
@@ -1546,6 +1586,7 @@ mod tests {
             loading: None,
             avatar: None,
             icons: HashMap::new(),
+            side: None,
         };
         let mut down = false;
         let mut frames = Vec::new();

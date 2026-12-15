@@ -15,7 +15,7 @@ use aero_core::address;
 use aero_core::extensions::{self as ext, Extension};
 use aero_core::logins::{self, Login};
 use aero_core::session;
-use aero_core::settings::{Settings, SEARCH};
+use aero_core::settings::{Settings, SEARCH, SIDE_W};
 use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
 use chrome::{Action, Banner, ChromeState, ExtensionClick, PasswordClick, Pick, Ring, SaveAnswer, Setting, Store};
@@ -51,6 +51,11 @@ struct Aero {
     unlocked: Option<Instant>,
     settings: Settings,
     extensions: Vec<Extension>,
+    /// The extension that has a side panel, and its picture.
+    side: Option<(extensions::Side, Option<egui::TextureHandle>)>,
+    /// The open side panels: for each tab with one, the panel's own id and when it opened.
+    sides: HashMap<TabId, (TabId, Instant)>,
+    side_changed: bool,
     /// The extension being downloaded, its name, and where the result arrives.
     adding: Option<(String, String, mpsc::Receiver<Result<extensions::Ready, &'static str>>)>,
     /// Your own picture behind the block, and the least darkening it needs.
@@ -155,6 +160,13 @@ enum Panel {
     Settings,
     Extensions,
     Passwords,
+}
+
+impl Win {
+    /// Whether this page is one of the window's: a tab's, or the panel beside one.
+    fn owns(&self, sides: &HashMap<TabId, (TabId, Instant)>, id: TabId) -> bool {
+        self.tabs.has(id) || sides.iter().any(|(page, side)| side.0 == id && self.tabs.has(*page))
+    }
 }
 
 /// Changes to which windows there are, made once every window has had its turn.
@@ -273,6 +285,9 @@ impl Aero {
             web,
             settings,
             extensions: extensions.unwrap_or_default(),
+            side: None,
+            sides: HashMap::new(),
+            side_changed: true,
             adding: None,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
             pages,
@@ -304,6 +319,22 @@ impl Aero {
                 }
             }
             Action::Close => self.win.closing = true,
+            Action::Side => {
+                let (Some(tab), Some((ext, _)), true) = (self.win.tabs.active(), &self.side, self.win.layout_page) else { return };
+                let page = tab.id;
+                match self.sides.remove(&page) {
+                    Some((side, _)) => {
+                        self.web.close(side);
+                        self.web.focus(page);
+                    }
+                    None => {
+                        let side = TabId::fresh();
+                        self.sides.insert(page, (side, Instant::now()));
+                        self.web.open_side(self.win.hwnd, side, page, ext);
+                    }
+                }
+                ctx.request_repaint();
+            }
             Action::NewWindow => {
                 let at = ctx.input(|i| i.viewport().outer_rect).map_or(Pos2::new(80.0, 80.0), |r| r.min + Vec2::splat(40.0));
                 self.open_window(TabStrip::new(), at, Vec2::new(theme::WINDOW_W, theme::WINDOW_H), None);
@@ -779,6 +810,23 @@ impl Aero {
             eprintln!("aero: couldn't save the extensions: {e}");
         }
         self.web.set_extensions(self.extensions.iter().map(|e| (e.id.clone(), e.on)).collect());
+        self.side_changed = true;
+    }
+
+    /// Looks again for an extension with a side panel, after the list changed.
+    fn find_side(&mut self, ctx: &egui::Context) {
+        let side = self.extensions.iter().filter(|e| e.on).find_map(|e| extensions::side(&e.id, &e.name));
+        if side.as_ref().map(|s| &s.id) != self.side.as_ref().map(|s| &s.0.id) {
+            for (_, (side, _)) in self.sides.drain() {
+                self.web.close(side);
+            }
+        }
+        self.web.side_key(side.is_some());
+        self.side = side.map(|s| {
+            let px = s.icon.as_deref().and_then(|b| platform::decode_image(b, 64));
+            let icon = px.map(|px| ctx.load_texture("side", egui::ColorImage::from_rgba_unmultiplied([64, 64], &px), egui::TextureOptions::LINEAR));
+            (s, icon)
+        });
     }
 
     /// Lets you pick a picture for behind the block. Aero keeps its own copy.
@@ -806,6 +854,9 @@ impl Aero {
             return;
         }
         self.web.close(id);
+        if let Some((side, _)) = self.sides.remove(&id) {
+            self.web.close(side);
+        }
         self.pages.remove(&id);
         // A window left without tabs goes by itself, if it isn't the only one.
         if self.win.tabs.close(id) == CloseOutcome::LastTabClosed && quits {
@@ -937,8 +988,14 @@ impl Aero {
                 self.stop_finding();
                 // Its address shows once the site answers: until then the page that opened it can write
                 // whatever it likes there, and that mustn't pass for the site.
+                let here = self.win.tabs.active().map(|t| t.id);
                 let id = self.win.tabs.open(&address::display_parts(&url).0, "about:blank");
                 self.web.adopt(popup, id);
+                // A tab Claude opens to work in, beside its panel (see claude-shim.js): not in your way.
+                if let Some(here) = here.filter(|t| url == "about:blank#aero-background" && self.sides.contains_key(t)) {
+                    self.web.keep(id);
+                    self.win.tabs.activate(here);
+                }
             }
             WebEvent::Account(Some(url)) if url != self.avatar_url => {
                 self.avatar_url = url.clone();
@@ -1174,7 +1231,7 @@ impl Aero {
                     let mut all: Vec<&mut Win> = std::iter::once(&mut self.win).chain(&mut self.others).collect();
                     let Some(from) = all.iter().position(|w| w.number == from).map(|i| all.swap_remove(i)) else { continue };
                     let Some(to) = all.into_iter().find(|w| w.number == to && !w.closing) else { continue };
-                    self.web.move_to(to.hwnd, &|id| from.tabs.has(id));
+                    self.web.move_to(to.hwnd, &|id| from.owns(&self.sides, id));
                     while let Some(id) = from.tabs.tabs().first().map(|t| t.id) {
                         to.tabs.add(from.tabs.take(id).unwrap());
                     }
@@ -1203,8 +1260,11 @@ impl Aero {
                 self.save_settings();
             }
             // Out of the closing window first: pages that stay, and downloads still running.
-            self.web.move_to(self.win.hwnd, &|id| self.win.tabs.has(id) || old.tabs.has(id));
+            self.web.move_to(self.win.hwnd, &|id| self.win.owns(&self.sides, id) || old.owns(&self.sides, id));
             for tab in old.tabs.tabs() {
+                if let Some((side, _)) = self.sides.remove(&tab.id) {
+                    self.web.close(side);
+                }
                 self.web.close(tab.id);
                 self.pages.remove(&tab.id);
             }
@@ -1401,6 +1461,17 @@ fn page_rect_px(ctx: &egui::Context) -> PxRect {
 /// Starting up and loading a page are over by then.
 const TIDY_AFTER: Duration = Duration::from_secs(5);
 
+const SIDE_SECS: f32 = 0.2;
+
+/// How wide the side panel and the edge beside it are, in physical pixels. The page keeps some room.
+fn side_size(ctx: &egui::Context, wanted: f32) -> (i32, i32) {
+    let room = ctx.content_rect().width() - SIDE_EDGE - 300.0;
+    let px = |points: f32| (points * ctx.pixels_per_point()).round() as i32;
+    (px(wanted.min(room).max(*SIDE_W.start())), px(SIDE_EDGE))
+}
+
+const SIDE_EDGE: f32 = 7.0;
+
 /// Where on a window the mouse holds it after tearing a tab off: on that tab.
 fn grip(page: bool) -> Vec2 {
     if page { Vec2::new(130.0, theme::ROW_H / 2.0) } else { Vec2::new(theme::PAD + 60.0, theme::PAD + theme::BAR_H + theme::STRIP_H / 2.0) }
@@ -1416,9 +1487,9 @@ impl eframe::App for Aero {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let windows: Vec<&Win> = std::iter::once(&self.win).chain(&self.others).collect();
         for w in windows.iter().filter(|w| platform::is_minimized(w.hwnd)) {
-            let mine = |id| w.tabs.has(id) || (w.number == 0 && !windows.iter().any(|o| o.tabs.has(id)));
+            let mine = |id| w.owns(&self.sides, id) || (w.number == 0 && !windows.iter().any(|o| o.owns(&self.sides, id)));
             let active = w.tabs.active().map(|t| (t.id, t.url.as_str()));
-            self.web.layout(w.hwnd, &mine, active, PxRect { x: 0, y: 0, w: 0, h: 0 }, false);
+            self.web.layout(w.hwnd, &mine, active, PxRect { x: 0, y: 0, w: 0, h: 0 }, None, false);
         }
     }
 
@@ -1428,6 +1499,9 @@ impl eframe::App for Aero {
         let front = self.windows().find(|w| platform::is_foreground(w.hwnd)).or(self.windows().find(|w| w.number == self.front)).map_or(0, |w| w.number);
         self.front = front;
         self.extension_arrived();
+        if std::mem::take(&mut self.side_changed) {
+            self.find_side(&ctx);
+        }
         while let Ok(bytes) = self.avatar_got.1.try_recv() {
             self.avatar = avatar_texture(&ctx, &bytes);
         }
@@ -1556,11 +1630,25 @@ impl Aero {
             loading: self.loading_line(&ctx),
             avatar: self.avatar.as_ref().map(|t| t.id()),
             icons: self.pages.iter().filter_map(|(id, p)| p.icon.as_ref().map(|(t, lum)| (*id, (t.id(), *lum)))).collect(),
+            side: self.side.as_ref().map(|(s, icon)| (s.name.as_str(), icon.as_ref().map(|i| i.id()), active.as_ref().is_some_and(|a| self.sides.contains_key(&a.0)))),
         };
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.win.tabs, &mut actions);
         let area = ui.max_rect();
         chrome::show(ui, area, &state, &mut self.win.input, &mut actions);
+        if active.as_ref().is_some_and(|a| self.sides.contains_key(&a.0)) && state.page >= 1.0 {
+            let (w, edge) = side_size(&ctx, self.settings.side_w);
+            let right = area.right() - w as f32 / ctx.pixels_per_point();
+            let r = Rect::from_min_max(Pos2::new(right - edge as f32 / ctx.pixels_per_point(), area.top() + theme::ROW_H), Pos2::new(right, area.bottom()));
+            let (moved, done) = chrome::side_edge(ui, r, &state.palette);
+            if moved != 0.0 {
+                self.settings.side_w = (w as f32 / ctx.pixels_per_point() - moved).clamp(*SIDE_W.start(), *SIDE_W.end());
+                ctx.request_repaint();
+            }
+            if done {
+                self.save_settings();
+            }
+        }
         if self.win.focus_input {
             platform::take_keyboard(self.win.hwnd);
         }
@@ -1581,10 +1669,22 @@ impl Aero {
         let page_open = self.win.layout_page && self.win.grow.is_none();
         // The first window also looks after pages without a tab, which are finishing a download.
         let first = self.win.number == 0;
-        let mine = |id| self.win.tabs.has(id) || (first && !self.others.iter().any(|w| w.tabs.has(id)));
+        let mine = |id| self.win.owns(&self.sides, id) || (first && !self.others.iter().any(|w| w.owns(&self.sides, id)));
         if self.win.hwnd != 0 {
             let minimized = platform::is_minimized(self.win.hwnd); // see `logic`
-            self.web.layout(self.win.hwnd, &mine, active, page_rect_px(&ctx), page_open && !minimized);
+            let mut page = page_rect_px(&ctx);
+            let side = active.and_then(|a| self.sides.get(&a.0)).map(|(side, since)| {
+                // The page makes room at once, so it's laid out only once; the panel slides in.
+                let (w, edge) = side_size(&ctx, self.settings.side_w);
+                let left = (1.0 - (since.elapsed().as_secs_f32() / SIDE_SECS).min(1.0)).powi(3);
+                if left > 0.0 {
+                    ctx.request_repaint();
+                }
+                let full = page.w;
+                page.w = full - w - edge;
+                (*side, PxRect { x: full - w + (w as f32 * left) as i32, w, ..page })
+            });
+            self.web.layout(self.win.hwnd, &mine, active, page, side, page_open && !minimized);
         }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         platform::resize_edges(self.win.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));

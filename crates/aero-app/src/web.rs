@@ -107,6 +107,7 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
         (false, true, 0x27) => Key::ArrowRight,
         (false, false, 0x74) => Key::F5,
         (true, false, 0x09) => Key::Tab,
+        (true, false, 0x45) => Key::E,
         (true, false, 0x46) => Key::F,
         (true, false, 0x4E) => Key::N,
         (true, false, 0x4C) => Key::L,
@@ -362,6 +363,31 @@ mod imp {
   });
 })();"#;
 
+    /// Runs in an extension's bare file: finds the marked page among the tabs, by its address where
+    /// extensions may not look inside, and opens the panel for it.
+    const FIND_TAB: &str = r#"async (mark, url, path) => {
+  const go = id => location.replace(path + id);
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const has = m => {
+    const e = document.documentElement, yes = e.getAttribute('data-aero-tab') === m;
+    if (yes) e.removeAttribute('data-aero-tab');
+    return yes;
+  };
+  for (let i = 0; i < 10; i++) {
+    const tabs = await chrome.tabs.query({});
+    const looks = tabs.map(t => Promise.race([
+      chrome.scripting.executeScript({ target: { tabId: t.id }, func: has, args: [mark] }).then(r => r[0].result ? t.id : null, () => null),
+      wait(700).then(() => null),
+    ]));
+    const id = (await Promise.all(looks)).find(Boolean);
+    if (id) return go(id);
+    const same = tabs.filter(t => t.url === url);
+    if (i > 2 && same.length === 1) return go(same[0].id);
+    await wait(150);
+  }
+  go('');
+}"#;
+
     /// What WebView2 reported, acted on at the next frame.
     enum Note {
         EnvReady(ICoreWebView2Environment),
@@ -396,6 +422,8 @@ mod imp {
         cert_stopped: RefCell<HashSet<TabId>>,
         /// Extensions the engine should have, and whether each is on. `None`: never had any.
         extensions: RefCell<Option<Vec<(String, bool)>>>,
+        /// Ctrl+E opens a side panel.
+        side_key: Cell<bool>,
         next_popup: Cell<u64>,
         next_download: Cell<u64>,
         /// Downloads still running, and the tab each came from.
@@ -461,6 +489,20 @@ mod imp {
         filters: mpsc::Receiver<Vec<u8>>,
         /// The running engine has been given the extensions.
         extensions_set: bool,
+        sides: HashMap<TabId, Side>,
+        /// Tabs an extension opened to work in: drawn also while another tab shows.
+        kept: HashSet<TabId>,
+    }
+
+    /// An extension's panel beside a page. It has to be told the engine's own number for the page's tab,
+    /// which only extensions can ask for. So the panel first opens a bare file of the extension,
+    /// looks for the page Aero has marked, and goes on from there.
+    struct Side {
+        page: TabId,
+        path: String,
+        for_tab: bool,
+        /// On its way to the panel's own page.
+        found: bool,
     }
 
     impl Web {
@@ -481,6 +523,7 @@ mod imp {
                 cert_ok: RefCell::default(),
                 cert_stopped: RefCell::default(),
                 extensions: RefCell::default(),
+                side_key: Cell::new(false),
                 next_popup: Cell::new(1),
                 next_download: Cell::new(1),
                 downloads: RefCell::default(),
@@ -498,6 +541,8 @@ mod imp {
                 token: secret(),
                 filters,
                 extensions_set: false,
+                sides: HashMap::new(),
+                kept: HashSet::new(),
             }
         }
 
@@ -629,6 +674,10 @@ mod imp {
 
         pub fn close(&mut self, tab: TabId) {
             self.pending.remove(&tab);
+            self.kept.remove(&tab);
+            if self.sides.remove(&tab).is_some() && self.sides.is_empty() {
+                self.kept.clear(); // its work ends with it
+            }
             if self.shared.downloads.borrow().values().any(|d| d.0 == tab) {
                 if let Some(v) = self.views.get(&tab) {
                     let _ = unsafe { v.webview.Navigate(w!("about:blank")) };
@@ -639,6 +688,40 @@ mod imp {
             }
             self.shared.page.borrow_mut().remove(&tab);
             self.shared.blocked.borrow_mut().remove(&tab);
+        }
+
+        /// Keeps a background tab drawn, as an extension works in it.
+        pub fn keep(&mut self, tab: TabId) {
+            self.kept.insert(tab);
+        }
+
+        pub fn side_key(&self, on: bool) {
+            self.shared.side_key.set(on);
+        }
+
+        /// Opens an extension's panel, as `side`, for the page in the tab `page`.
+        pub fn open_side(&mut self, parent: isize, side: TabId, page: TabId, ext: &crate::extensions::Side) {
+            self.sides.insert(side, Side { page, path: ext.page.clone(), for_tab: ext.for_tab, found: false });
+            self.navigate(parent, side, &format!("chrome-extension://{}/manifest.json", ext.id));
+        }
+
+        /// The bare file has loaded: looks for the page and opens the panel for it.
+        fn find_page(&mut self, side: TabId) {
+            let (Some(panel), Some(s)) = (self.views.get(&side), self.sides.get_mut(&side)) else { return };
+            s.found = true;
+            let run = |v: &View, script: String| {
+                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = unsafe { v.webview.ExecuteScript(&HSTRING::from(script), &done) };
+            };
+            if !s.for_tab {
+                return run(panel, format!("location.replace({})", js_string(&s.path)));
+            }
+            let mark = js_string(&secret());
+            if let Some(page) = self.views.get(&s.page) {
+                run(page, format!("document.documentElement.setAttribute('data-aero-tab', {mark})"));
+            }
+            let url = js_string(self.shared.page.borrow().get(&s.page).map_or("", |u| u));
+            run(panel, format!("({FIND_TAB})({mark}, {url}, {})", js_string(&s.path)));
         }
 
         /// Puts these tabs' pages, as they are, into another of Aero's windows. Needed before a window
@@ -665,7 +748,7 @@ mod imp {
         /// Call every frame for each window: of the tabs that are `mine`, shows the active one's
         /// page at `rect` (when `visible`) and hides the rest. The active tab's page is made here when it has none yet: a tab restored
         /// from last time, one let go of to save memory, or after the engine restarted.
-        pub fn layout(&mut self, parent: isize, mine: &dyn Fn(TabId) -> bool, active: Option<(TabId, &str)>, rect: PxRect, visible: bool) {
+        pub fn layout(&mut self, parent: isize, mine: &dyn Fn(TabId) -> bool, active: Option<(TabId, &str)>, rect: PxRect, side: Option<(TabId, PxRect)>, visible: bool) {
             self.parent = parent;
             self.move_to(parent, mine);
             if let Some((tab, url)) = active {
@@ -693,7 +776,12 @@ mod imp {
             for (&tab, v) in self.views.iter_mut().filter(|(id, _)| mine(**id)) {
                 v.ready |= v.content_at.is_some_and(|t| t.elapsed() >= SHOW_AFTER);
                 unsafe {
-                    if visible && active == Some(tab) {
+                    let place = if active == Some(tab) { Some(rect) } else { side.filter(|s| s.0 == tab).map(|s| s.1) };
+                    // Pages an extension works on go on being drawn below the window, or it couldn't see them.
+                    let worked_on = self.kept.contains(&tab) || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab);
+                    let aside = worked_on.then_some(PxRect { y: rect.y + 2 * rect.h.max(1), ..rect });
+                    let shows = place.is_some();
+                    if let Some(rect) = place.or(aside).filter(|_| visible) {
                         // Until it's ready the page is drawn just below the window, out of sight. Hidden
                         // pages aren't drawn at all, so it would only start once it was shown.
                         let at = if v.ready { rect } else { PxRect { y: rect.y + rect.h, ..rect } };
@@ -711,7 +799,9 @@ mod imp {
                             }
                             memory_target(&v.webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                             let _ = v.controller.SetIsVisible(true);
-                            let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            if shows {
+                                let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            }
                             v.shown = true;
                         }
                         if std::mem::take(&mut v.reload_for_blocking) && v.problem.is_none() {
@@ -726,8 +816,9 @@ mod imp {
                         v.shown = false;
                         v.hidden_since = now;
                     }
-                    if active == Some(tab) {
-                        continue; // only background tabs sleep
+                    // Only background tabs sleep, and not while an extension's panel works on them.
+                    if active == Some(tab) || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab) {
+                        continue;
                     }
                     let hidden = now - v.hidden_since;
                     let downloading = self.shared.downloads.borrow().values().any(|d| d.0 == tab);
@@ -804,6 +895,10 @@ mod imp {
                         out.push(WebEvent::Loading(tab, true));
                         out.push(WebEvent::Blocked(tab, 0));
                     }
+                    // A panel isn't shown before its own page.
+                    Note::Content(tab) if self.sides.get(&tab).is_some_and(|s| !s.found) => {}
+                    Note::Finished(tab, ..) if self.sides.get(&tab).is_some_and(|s| !s.found) => self.find_page(tab),
+                    Note::Ready(tab) if self.sides.get(&tab).is_some_and(|s| !s.found) => {}
                     Note::Content(tab) => {
                         if let Some(v) = self.views.get_mut(&tab) {
                             v.content_at = Some(Instant::now());
@@ -1414,6 +1509,9 @@ mod imp {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             args.ResourceContext(&mut context)?;
             let Some(page) = s.page.try_borrow().ok().and_then(|p| p.get(&tab).cloned()) else { return Ok(()) };
+            if page.starts_with("chrome-extension://") {
+                return Ok(()); // an extension's own page
+            }
             let kind = match context {
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT if url == page => return Ok(()), // the page itself
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
@@ -1484,7 +1582,9 @@ mod imp {
             let mut vk = 0u32;
             args.VirtualKey(&mut vk)?;
             let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-            if let Some((mods, key)) = super::shortcut(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
+            let ours = super::shortcut(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+            // Ctrl+E is the page's own, unless an extension has a side panel to open.
+            if let Some((mods, key)) = ours.filter(|(_, k)| *k != egui::Key::E || s.side_key.get()) {
                 args.SetHandled(true)?;
                 s.note(Note::App(WebEvent::Key(mods, key)));
             }
@@ -1562,7 +1662,10 @@ mod imp_stub {
         pub fn adopt(&mut self, _popup: PopupId, _tab: TabId) {}
         pub fn close(&mut self, _tab: TabId) {}
         pub fn move_to(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool) {}
-        pub fn layout(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool, _active: Option<(TabId, &str)>, _rect: PxRect, _visible: bool) {}
+        pub fn layout(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool, _active: Option<(TabId, &str)>, _rect: PxRect, _side: Option<(TabId, PxRect)>, _visible: bool) {}
+        pub fn side_key(&self, _on: bool) {}
+        pub fn keep(&mut self, _tab: TabId) {}
+        pub fn open_side(&mut self, _parent: isize, _side: TabId, _page: TabId, _ext: &crate::extensions::Side) {}
         pub fn events(&mut self) -> Vec<WebEvent> {
             Vec::new()
         }

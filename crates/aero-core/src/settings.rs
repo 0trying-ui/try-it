@@ -15,7 +15,11 @@ pub struct Settings {
     pub block_ads: bool,
     /// Offer to save the password after you log in somewhere.
     pub save_logins: bool,
+    /// Width of an extension's side panel.
+    pub side_w: f32,
 }
+
+pub const SIDE_W: std::ops::RangeInclusive<f32> = 320.0..=800.0;
 
 /// Search engines: name, and the address the search words go after.
 pub const SEARCH: [(&str, &str); 3] = [
@@ -28,7 +32,7 @@ pub const MAX_DIM: f32 = 0.9;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dim: 0.55, at: 0.5, low_memory: false, search: 0, restore: true, block_ads: true, save_logins: true }
+        Self { dim: 0.55, at: 0.5, low_memory: false, search: 0, restore: true, block_ads: true, save_logins: true, side_w: 400.0 }
     }
 }
 
@@ -41,6 +45,7 @@ impl Settings {
             match (name.trim(), number) {
                 ("dim", Some(n)) => s.dim = n.clamp(0.0, MAX_DIM),
                 ("at", Some(n)) => s.at = n.clamp(0.0, 1.0),
+                ("side_w", Some(n)) => s.side_w = n.clamp(*SIDE_W.start(), *SIDE_W.end()),
                 ("low_memory", _) => s.low_memory = value.trim() == "true",
                 ("search", _) => s.search = SEARCH.iter().position(|e| e.0 == value.trim()).unwrap_or(0),
                 ("restore", _) => s.restore = value.trim() != "false",
@@ -53,8 +58,8 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        let Self { dim, at, low_memory, search, restore, block_ads, save_logins } = self;
-        format!("dim={dim}\nat={at}\nlow_memory={low_memory}\nsearch={}\nrestore={restore}\nblock_ads={block_ads}\nsave_logins={save_logins}\n", SEARCH[*search].0)
+        let Self { dim, at, low_memory, search, restore, block_ads, save_logins, side_w } = self;
+        format!("dim={dim}\nat={at}\nlow_memory={low_memory}\nsearch={}\nrestore={restore}\nblock_ads={block_ads}\nsave_logins={save_logins}\nside_w={side_w}\n", SEARCH[*search].0)
     }
 }
 
@@ -64,7 +69,7 @@ mod tests {
 
     #[test]
     fn settings_come_back_and_bad_ones_are_ignored() {
-        let s = Settings { dim: 0.7, at: 0.25, low_memory: true, search: 1, restore: false, block_ads: false, save_logins: false };
+        let s = Settings { dim: 0.7, at: 0.25, low_memory: true, search: 1, restore: false, block_ads: false, save_logins: false, side_w: 512.5 };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         assert_eq!(Settings::from_text("dim=NaN\nat=oops\nlow_memory=maybe\nsearch=Nope\nrestore=\nnew=1\njunk"), Settings::default());
         assert_eq!(Settings::from_text("dim=3\nat=9"), Settings { dim: MAX_DIM, at: 1.0, ..Settings::default() });

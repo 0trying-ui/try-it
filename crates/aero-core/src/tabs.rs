@@ -7,6 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
 
+impl TabId {
+    /// An id for a page that's in no strip, like an extension's side panel.
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Relaxed))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
     pub id: TabId,
@@ -121,8 +129,7 @@ impl TabStrip {
 
     /// Opens a tab right after the active one and activates it.
     pub fn open(&mut self, title: &str, url: &str) -> TabId {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = TabId(NEXT.fetch_add(1, Relaxed));
+        let id = TabId::fresh();
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, Tab { id, title: title.to_owned(), url: url.to_owned() });
         self.active = at;

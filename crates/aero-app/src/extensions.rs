@@ -13,6 +13,59 @@ pub fn folder(id: &str) -> PathBuf {
     web::data_dir().join("Extensions").join(id)
 }
 
+/// An extension that works in a panel beside the page.
+pub struct Side {
+    pub id: String,
+    pub name: String,
+    /// The panel's page, from the top: "/sidepanel.html?tabId=".
+    pub page: String,
+    /// The page wants the engine's number of the tab it's for at its end.
+    pub for_tab: bool,
+    pub icon: Option<Vec<u8>>,
+}
+
+/// Claude's extension names its panel only while running, so Aero knows it by id.
+const CLAUDE: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
+
+/// Puts Aero's helper in front of the code of Claude's extension, where it isn't yet.
+fn help_claude(dir: &Path) -> Option<()> {
+    const HELPER: &str = include_str!("../assets/claude-shim.js");
+    const WORKER: &str = "aero-worker.js";
+    let file = dir.join("manifest.json");
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
+    blocker::write_atomic(&dir.join("aero-shim.js"), HELPER.as_bytes()).ok()?;
+    for page in ["sidepanel.html", "options.html"] {
+        let html = fs::read_to_string(dir.join(page)).ok()?;
+        if !html.contains("/aero-shim.js") {
+            let html = html.replacen("<head>", "<head><script src=\"/aero-shim.js\"></script>", 1);
+            blocker::write_atomic(&dir.join(page), html.as_bytes()).ok()?;
+        }
+    }
+    let worker = manifest.pointer("/background/service_worker")?.as_str()?.to_owned();
+    if worker != WORKER {
+        let code = format!("import './aero-shim.js';\nimport './{worker}';\n");
+        blocker::write_atomic(&dir.join(WORKER), code.as_bytes()).ok()?;
+        *manifest.pointer_mut("/background/service_worker")? = WORKER.into();
+        blocker::write_atomic(&file, manifest.to_string().as_bytes()).ok()?;
+    }
+    Some(())
+}
+
+pub fn side(id: &str, name: &str) -> Option<Side> {
+    if id == CLAUDE && help_claude(&folder(id)).is_none() {
+        eprintln!("aero: couldn't prepare Claude's extension");
+    }
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(folder(id).join("manifest.json")).ok()?).ok()?;
+    let (page, for_tab) = match manifest.pointer("/side_panel/default_path").and_then(Value::as_str) {
+        _ if id == CLAUDE => ("sidepanel.html?tabId=", true),
+        Some(page) => (page, false),
+        None => return None,
+    };
+    let icon = manifest["icons"].as_object().and_then(|i| i.iter().max_by_key(|(size, _)| size.parse().unwrap_or(0)));
+    let icon = icon.and_then(|(_, file)| fs::read(folder(id).join(file.as_str()?.trim_start_matches('/'))).ok());
+    Some(Side { id: id.to_owned(), name: name.to_owned(), page: format!("/{}", page.trim_start_matches('/')), for_tab, icon })
+}
+
 /// An unpacked extension, not yet added: its own page, and whether it works on every site.
 pub struct Ready {
     pub page: String,
