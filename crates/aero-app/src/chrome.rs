@@ -24,6 +24,10 @@ pub enum Action {
     Login,
     FocusAddress,
     Back,
+    Forward,
+    Reload,
+    /// Turn the ad blocker off for this site, or back on.
+    ToggleBlocking,
 }
 
 pub struct ChromeState<'a> {
@@ -37,6 +41,10 @@ pub struct ChromeState<'a> {
     pub can_go_back: bool,
     /// Colours for the row: the page's own colour with a page open, dark otherwise.
     pub palette: t::Palette,
+    /// The ad blocker's label for this page ("12 blocked", "Blocking off"), if any.
+    pub blocked: Option<String>,
+    /// The loading line under the row: how far along (0–1) and how visible (0–1).
+    pub loading: Option<(f32, f32)>,
 }
 
 /// Lays out and paints everything inside `area` (the window's content rect).
@@ -99,10 +107,11 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
 
     let login = login_button(ui, Pos2::new(row.left() + 10.0, row.center().y), pal, out);
     let buttons = button_row(row, 18.0, 3);
-    let pill = Rect::from_min_size(
-        Pos2::new(buttons.left() - 22.0 - t::PILL_W, row.center().y - 15.0),
-        Vec2::new(t::PILL_W, 30.0),
-    );
+    let pill_right = match &st.blocked {
+        Some(label) => blocked_label(ui, label, Pos2::new(buttons.left() - 16.0, row.center().y), pal, out) - 8.0,
+        None => buttons.left() - 22.0,
+    };
+    let pill = Rect::from_min_size(Pos2::new(pill_right - t::PILL_W, row.center().y - 15.0), Vec2::new(t::PILL_W, 30.0));
     address_pill(ui, pill, st, input, out);
     window_buttons(ui, buttons, st, out);
     let back = Rect::from_center_size(Pos2::new(pill.left() - 20.0, row.center().y), Vec2::splat(28.0));
@@ -110,6 +119,32 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
 
     let tabs = Rect::from_min_max(Pos2::new(login.right() + 8.0, row.center().y - 14.0), Pos2::new(back.left() - 10.0, row.center().y + 14.0));
     tabs_row(ui, tabs, row, st.tabs, pal, out);
+
+    // A thin line along the bottom of the row while the page loads; it fills and fades when done.
+    if let Some((done, alpha)) = st.loading {
+        let line = Rect::from_min_size(row.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(row.width() * done, 2.0));
+        ui.painter().rect_filled(line, 0, rgb(t::ACCENT).gamma_multiply(alpha));
+    }
+}
+
+/// Quiet text with how many ads and trackers were blocked; click to turn blocking off for
+/// the site (or on again). Its right edge is at `right_mid`; returns its left edge.
+fn blocked_label(ui: &mut Ui, label: &str, right_mid: Pos2, pal: &t::Palette, out: &mut Vec<Action>) -> f32 {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), t::regular(12.0), pal.dim);
+    let r = Rect::from_min_size(Pos2::new(right_mid.x - galley.size().x - 16.0, right_mid.y - 13.0), Vec2::new(galley.size().x + 16.0, 26.0));
+    let resp = ui
+        .interact(r, Id::unique("blocked"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Ads and trackers blocked on this page. Click to turn blocking off or on for this site.");
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 8, pal.hover);
+    }
+    let color = if resp.hovered() { pal.text } else { pal.dim };
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, color);
+    if resp.clicked() {
+        out.push(Action::ToggleBlocking);
+    }
+    r.left()
 }
 
 /// Quiet "‹": dim when there is nowhere to go back to, brighter when there is.
@@ -309,11 +344,33 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, tabs: &TabStrip, pal: &t
 
     // Clipped painter, so tabs scrolled half out of view are cut at the edge.
     let p = ui.painter_at(view);
-    for (i, tab) in tabs.tabs().iter().enumerate() {
-        let r = Rect::from_min_size(
-            Pos2::new(view.left() - scroll + i as f32 * (tab_w + gap), inner.top()),
-            Vec2::new(tab_w, inner.height()),
-        );
+    let ctx = ui.ctx().clone();
+    // Tabs slide to their places, and a new tab grows in from nothing.
+    let seen_id = Id::unique("tabs-seen");
+    let mut seen: Vec<TabId> = ui.data(|d| d.get_temp(seen_id)).unwrap_or_default();
+    let slots: Vec<(f32, f32)> = tabs
+        .tabs()
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let grow_id = Id::unique(("tab-grow", tab.id));
+            if !seen.contains(&tab.id) {
+                ctx.animate_value_with_time(grow_id, 0.0, t::TAB_SECS); // start from nothing
+            }
+            let grow = ctx.animate_value_with_time(grow_id, 1.0, t::TAB_SECS);
+            let x = ctx.animate_value_with_time(Id::unique(("tab-x", tab.id)), i as f32 * (tab_w + gap), t::TAB_SECS);
+            (x, tab_w * grow)
+        })
+        .collect();
+    seen = tabs.tabs().iter().map(|t| t.id).collect();
+    ui.data_mut(|d| d.insert_temp(seen_id, seen));
+    // The active tab's highlight slides from the old tab to the new one.
+    let (ax, aw) = slots.get(tabs.active_index()).copied().unwrap_or_default();
+    let hx = ctx.animate_value_with_time(Id::unique("tab-highlight"), ax, t::TAB_SECS);
+    p.rect_filled(Rect::from_min_size(Pos2::new(view.left() - scroll + hx, inner.top()), Vec2::new(aw, inner.height())), 9, pal.active);
+
+    for (tab, &(x, w)) in tabs.tabs().iter().zip(&slots) {
+        let r = Rect::from_min_size(Pos2::new(view.left() - scroll + x, inner.top()), Vec2::new(w, inner.height()));
         let hit = r.intersect(view);
         if hit.width() <= 0.0 {
             continue; // scrolled out of view
@@ -322,9 +379,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, tabs: &TabStrip, pal: &t
         let resp = ui.interact(hit, Id::unique(("tab", tab.id)), Sense::click());
         let hovered = resp.hovered();
 
-        if active {
-            p.rect_filled(r, 9, pal.active);
-        } else if hovered {
+        if hovered && !active {
             p.rect_filled(r, 9, pal.hover);
         }
 
@@ -336,7 +391,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, tabs: &TabStrip, pal: &t
         p.text(tile.center(), Align2::CENTER_CENTER, letter, t::semibold(9.5), ink);
 
         // Close button on the active and hovered tabs.
-        let show_x = (active || hovered) && tab_w > 70.0;
+        let show_x = (active || hovered) && w > 70.0;
         let x_rect = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(20.0));
         let mut x_clicked = false;
         if show_x {
@@ -419,12 +474,18 @@ fn fade(p: &egui::Painter, r: Rect, color: Color32, solid_left: bool) {
     p.add(m);
 }
 
-/// Keyboard shortcuts for tabs.
+/// Keyboard shortcuts.
 pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
     use egui::Modifiers;
     ctx.input_mut(|i| {
         if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
             out.push(Action::Back);
+        }
+        if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
+            out.push(Action::Forward);
+        }
+        if i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::COMMAND, Key::R) {
+            out.push(Action::Reload);
         }
         if i.consume_key(Modifiers::COMMAND, Key::L) {
             out.push(Action::FocusAddress);

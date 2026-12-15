@@ -1,16 +1,22 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod blocker;
 mod chrome;
+#[cfg(windows)]
+mod install;
+mod pages;
 mod platform;
 mod theme;
 mod web;
 
 use aero_core::address;
-use aero_core::tabs::{CloseOutcome, TabStrip, NEW_TAB_TITLE};
+use aero_core::session;
+use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
 use chrome::{Action, ChromeState};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use web::{PxRect, Web, WebEvent};
 
 struct Aero {
@@ -26,11 +32,24 @@ struct Aero {
     /// Which layout is drawn: the one-row page layout, or the floating block.
     layout_page: bool,
     grow: Option<Grow>,
-    /// Tabs whose page can go back.
-    can_go_back: std::collections::HashSet<aero_core::tabs::TabId>,
-    /// The page's top-edge colour, which the row takes on; and when it was last read.
-    page_color: Option<[u8; 3]>,
-    color_read: Instant,
+    /// What each tab's page last reported.
+    pages: HashMap<TabId, PageInfo>,
+    /// Where the page window was before it last shrank to the block, and whether it was maximized.
+    page_window: Option<(Rect, bool)>,
+    /// Tabs are remembered between runs (not with --demo).
+    remember: bool,
+    saved: String,
+    saved_at: Instant,
+}
+
+#[derive(Default)]
+struct PageInfo {
+    can_go_back: bool,
+    /// When the current load started, while it is loading.
+    loading: Option<Instant>,
+    /// The colour along the page's top edge, which the row takes on.
+    color: Option<[u8; 3]>,
+    blocked: u32,
 }
 
 /// The window growing into the page layout, or shrinking back to the block.
@@ -39,6 +58,7 @@ struct Grow {
     from: Rect,
     to: Rect,
     to_page: bool,
+    maximize: bool,
 }
 
 impl Aero {
@@ -57,6 +77,17 @@ impl Aero {
             tabs.open("Recipe: miso ramen", "");
             tabs.open("Hacker News", "");
             tabs.activate(first);
+        } else {
+            // Last time's tabs come back, with the new tab last and active, so Aero starts as the
+            // small block. Their pages load when you open them.
+            let blank = tabs.active().unwrap().id;
+            let saved = std::fs::read_to_string(session_file()).unwrap_or_default();
+            for (url, title) in session::from_text(&saved) {
+                let title = if title.trim().is_empty() { address::display_parts(&url).0 } else { title };
+                tabs.open(&title, &url);
+            }
+            tabs.move_tab(blank, tabs.len());
+            tabs.activate(blank);
         }
         Self {
             tabs,
@@ -67,13 +98,16 @@ impl Aero {
             hwnd: 0,
             layout_page: false,
             grow: None,
-            can_go_back: Default::default(),
-            page_color: None,
-            color_read: Instant::now(),
+            pages: HashMap::new(),
+            page_window: None,
+            remember: !demo,
+            saved: String::new(),
+            saved_at: Instant::now(),
         }
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        let active = self.tabs.active().map(|t| t.id);
         match action {
             Action::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
             Action::ToggleMaximize => {
@@ -86,48 +120,91 @@ impl Aero {
                 self.tabs.activate(id);
                 self.input.clear();
             }
-            Action::CloseTab(id) => {
-                self.web.close(id);
-                if self.tabs.close(id) == CloseOutcome::LastTabClosed {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
+            Action::CloseTab(id) => self.close_tab(ctx, id),
             Action::NewTab => {
                 self.tabs.open_new_tab();
                 self.input.clear();
                 self.focus_input = true;
             }
             Action::FocusAddress => self.focus_input = true,
-            Action::Back => {
+            Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
+            Action::Forward => active.into_iter().for_each(|t| self.web.forward(t)),
+            Action::Reload => active.into_iter().for_each(|t| self.web.reload(t)),
+            Action::ToggleBlocking => {
                 if let Some(tab) = self.tabs.active() {
-                    self.web.back(tab.id);
+                    let (id, url) = (tab.id, tab.url.clone());
+                    self.web.toggle_blocking(id, &url);
                 }
             }
             Action::Go(text) => {
-                if let Some(url) = address::resolve(&text) {
-                    let id = self.tabs.active().unwrap().id;
-                    self.open(ctx, id, &url);
+                if let (Some(url), Some(id)) = (address::resolve(&text), active) {
+                    self.open(id, &url);
                 }
             }
             // Signs you in to Google inside Aero, so Google sites know you.
             // shortcut: no Aero account yet; the profile picture comes with Aero's own sync accounts.
             Action::Login => {
                 let id = self.tabs.open(NEW_TAB_TITLE, "");
-                self.open(ctx, id, "https://accounts.google.com/");
+                self.open(id, "https://accounts.google.com/");
             }
         }
     }
 
-    fn open(&mut self, ctx: &egui::Context, tab: aero_core::tabs::TabId, url: &str) {
+    fn open(&mut self, tab: TabId, url: &str) {
         self.tabs.set_url(tab, url);
         self.tabs.set_title(tab, &address::display_parts(url).0); // until the page sends its title
         self.input.clear();
-        self.web.navigate(self.hwnd, tab, url, page_rect_px(ctx));
+        self.web.navigate(self.hwnd, tab, url);
     }
 
-    /// Starts growing into the page layout or shrinking back when pages open or all close.
+    fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        self.web.close(id);
+        self.pages.remove(&id);
+        if self.tabs.close(id) == CloseOutcome::LastTabClosed {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn on_web_event(&mut self, ctx: &egui::Context, event: WebEvent) {
+        match event {
+            WebEvent::Title(tab, title) if !title.trim().is_empty() => {
+                self.tabs.set_title(tab, &title);
+            }
+            WebEvent::Title(..) => {}
+            WebEvent::Address(tab, url) => {
+                self.tabs.set_url(tab, &url);
+            }
+            WebEvent::History { tab, back } => self.pages.entry(tab).or_default().can_go_back = back,
+            WebEvent::Loading(tab, on) => {
+                let page = self.pages.entry(tab).or_default();
+                page.loading = on.then(|| page.loading.unwrap_or_else(Instant::now));
+            }
+            WebEvent::Color(tab, c) => self.pages.entry(tab).or_default().color = Some(c),
+            WebEvent::Blocked(tab, n) => self.pages.entry(tab).or_default().blocked = n,
+            WebEvent::Popup(popup, url) => {
+                let id = self.tabs.open(&address::display_parts(&url).0, &url);
+                self.web.adopt(popup, id);
+            }
+            WebEvent::Leave(tab) => self.close_tab(ctx, tab),
+            // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
+            WebEvent::Key(modifiers, key) => ctx.input_mut(|i| {
+                i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
+            }),
+            WebEvent::EngineMissing(why) => {
+                eprintln!("aero: WebView2 failed to start: {why}");
+                platform::message(
+                    "Aero can't show web pages",
+                    "Aero uses Microsoft Edge WebView2 to show pages, and it isn't working on this PC.\n\n\
+                     It comes with Windows 11. On Windows 10, install \"WebView2 Runtime\" from Microsoft's website, then open Aero again.",
+                );
+            }
+        }
+    }
+
+    /// Grows into the page layout when the active tab has a page, and shrinks back to the
+    /// search block for a new tab (or when no page is left).
     fn update_layout(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let want_page = self.tabs.tabs().iter().any(|t| !t.url.is_empty());
+        let want_page = self.tabs.active().is_some_and(|t| !t.url.is_empty());
         let heading_to = self.grow.as_ref().map_or(self.layout_page, |g| g.to_page);
         if want_page != heading_to {
             let (outer, monitor, maximized) = ctx.input(|i| {
@@ -140,17 +217,24 @@ impl Aero {
             let grow = if want_page {
                 // From exactly where the visible block is, so the switch of layout doesn't jump.
                 let from = Rect::from_min_size(outer.min + Vec2::splat(theme::PAD), Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H));
+                // Back to where the page window was, or 80% of the screen the first time.
                 // shortcut: assumes the window is on the main monitor at (0, 0); multi-monitor later.
-                let to = Rect::from_center_size((monitor / 2.0).to_pos2(), monitor * theme::PAGE_SCREEN_SHARE);
+                let (to, maximize) = self.page_window.unwrap_or_else(|| {
+                    (Rect::from_center_size((monitor / 2.0).to_pos2(), monitor * theme::PAGE_SCREEN_SHARE), false)
+                });
+                let to = if maximize { Rect::from_min_size(Pos2::ZERO, monitor) } else { to };
                 self.layout_page = true;
                 platform::style_window(frame, true);
-                Grow { start: Instant::now(), from, to, to_page: true }
+                Grow { start: Instant::now(), from, to, to_page: true, maximize }
             } else {
+                if self.grow.is_none() {
+                    self.page_window = Some((outer, maximized));
+                }
                 let to = Rect::from_min_size(
-                    Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top() - theme::PAD),
+                    Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top().max(0.0) + 40.0),
                     Vec2::new(theme::WINDOW_W, theme::WINDOW_H),
                 );
-                Grow { start: Instant::now(), from: outer, to, to_page: false }
+                Grow { start: Instant::now(), from: outer, to, to_page: false, maximize: false }
             };
             self.focus_input = !want_page;
             self.grow = Some(grow);
@@ -160,8 +244,9 @@ impl Aero {
         let t = (g.start.elapsed().as_secs_f32() / theme::GROW_SECS).min(1.0);
         let k = 1.0 - (1.0 - t).powi(3); // ease-out: fast start, gentle stop
         let r = Rect::from_min_max(g.from.min.lerp(g.to.min, k), g.from.max.lerp(g.to.max, k));
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size()));
+        let ppp = ctx.pixels_per_point();
+        let px = |v: f32| (v * ppp).round() as i32;
+        platform::set_window_rect(self.hwnd, px(r.min.x), px(r.min.y), px(r.width()), px(r.height()));
         if t < 1.0 {
             ctx.request_repaint();
         } else {
@@ -169,37 +254,61 @@ impl Aero {
                 self.layout_page = false;
                 platform::style_window(frame, false);
             }
+            if g.maximize {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
             self.grow = None;
         }
     }
-}
 
-impl Aero {
-    /// Row colours: the page's top-edge colour (read a few times a second, eased in), or dark.
-    fn row_palette(&mut self, ctx: &egui::Context, focused: bool) -> theme::Palette {
+    /// Row colours: the active page's top-edge colour, eased in, or dark.
+    fn row_palette(&self, ctx: &egui::Context) -> theme::Palette {
         let showing = self.layout_page && self.grow.is_none();
-        if !showing {
-            self.page_color = None;
-        } else if self.color_read.elapsed().as_millis() >= 250 {
-            self.color_read = Instant::now();
-            // Only while Aero is in front: otherwise the screen shows other windows there.
-            if focused {
-                let r = page_rect_px(ctx);
-                if let Some(c) = platform::page_top_color(self.hwnd, r.x, r.y, r.w) {
-                    self.page_color = Some(c);
-                }
-            }
-        }
-        if showing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
+        let page = self.tabs.active().and_then(|t| self.pages.get(&t.id)).and_then(|p| p.color);
         let dark = theme::rgb(theme::STRIP_FILL);
-        let target = self.page_color.unwrap_or([dark.r(), dark.g(), dark.b()]);
+        let target = page.filter(|_| showing).unwrap_or([dark.r(), dark.g(), dark.b()]);
         let c: Vec<u8> = (0..3)
             .map(|i| ctx.animate_value_with_time(egui::Id::unique(("row-color", i)), target[i] as f32, 0.25).round() as u8)
             .collect();
         theme::Palette::on(egui::Color32::from_rgb(c[0], c[1], c[2]))
     }
+
+    /// The loading line: creeps towards the end while loading, then fills and fades out.
+    fn loading_line(&self, ctx: &egui::Context) -> Option<(f32, f32)> {
+        let tab = self.tabs.active()?.id;
+        let since = self.pages.get(&tab).and_then(|p| p.loading);
+        let alpha = ctx.animate_bool_with_time(egui::Id::unique(("loading", tab)), since.is_some(), 0.3);
+        if alpha <= 0.0 {
+            return None;
+        }
+        let done = match since {
+            Some(t) => {
+                ctx.request_repaint_after(Duration::from_millis(33));
+                0.1 + 0.8 * (1.0 - (-t.elapsed().as_secs_f32() / 1.5).exp())
+            }
+            None => 1.0,
+        };
+        Some((done, alpha))
+    }
+
+    /// Saves the open tabs when they changed (checked every few seconds, and on exit).
+    fn save_session(&mut self, force: bool) {
+        if !self.remember || (!force && self.saved_at.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        self.saved_at = Instant::now();
+        let text = session::to_text(&self.tabs);
+        if text != self.saved {
+            if let Err(e) = blocker::write_atomic(&session_file(), text.as_bytes()) {
+                eprintln!("aero: couldn't save tabs: {e}");
+            }
+            self.saved = text;
+        }
+    }
+}
+
+fn session_file() -> std::path::PathBuf {
+    web::data_dir().join("session.txt")
 }
 
 /// Where the page goes: everything under the top row, in physical pixels.
@@ -219,33 +328,28 @@ impl eframe::App for Aero {
         }
         let ctx = ui.ctx().clone();
         for event in self.web.events() {
-            match event {
-                WebEvent::Title(tab, title) if !title.is_empty() => {
-                    self.tabs.set_title(tab, &title);
-                }
-                WebEvent::Address(tab, url) => {
-                    self.tabs.set_url(tab, &url);
-                }
-                WebEvent::CanGoBack(tab, yes) => {
-                    if yes {
-                        self.can_go_back.insert(tab);
-                    } else {
-                        self.can_go_back.remove(&tab);
-                    }
-                }
-                // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
-                WebEvent::Key(modifiers, key) => ctx.input_mut(|i| {
-                    i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
-                }),
-                _ => {}
-            }
+            self.on_web_event(&ctx, event);
         }
         self.update_layout(&ctx, frame);
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || platform::is_foreground(self.hwnd);
-        let palette = self.row_palette(&ctx, focused);
-        let state = ChromeState { tabs: &self.tabs, window_focused: focused, page_open: self.layout_page, focus_input: self.focus_input,
-            can_go_back: self.tabs.active().is_some_and(|t| self.can_go_back.contains(&t.id)), palette };
+        let active = self.tabs.active().map(|t| (t.id, t.url.clone()));
+        let page = active.as_ref().and_then(|(id, _)| self.pages.get(id));
+        let blocked = match (&active, page) {
+            (Some((_, url)), _) if self.web.blocking_off(url) => Some("Blocking off".to_owned()),
+            (_, Some(p)) if p.blocked > 0 => Some(format!("{} blocked", p.blocked)),
+            _ => None,
+        };
+        let state = ChromeState {
+            tabs: &self.tabs,
+            window_focused: focused,
+            page_open: self.layout_page,
+            focus_input: self.focus_input,
+            can_go_back: page.is_some_and(|p| p.can_go_back),
+            palette: self.row_palette(&ctx),
+            blocked,
+            loading: self.loading_line(&ctx),
+        };
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.tabs, &mut actions);
         let area = ui.max_rect();
@@ -257,10 +361,19 @@ impl eframe::App for Aero {
         for a in actions {
             self.apply(&ctx, a);
         }
+        // Start the engine while the first address is being typed, so the page opens sooner.
+        if !self.input.is_empty() {
+            self.web.warm_up();
+        }
 
         // The page appears once the window has finished growing.
-        let active = self.tabs.active().map(|t| t.id);
-        self.web.layout(active, page_rect_px(&ctx), self.layout_page && self.grow.is_none());
+        let active = self.tabs.active().map(|t| (t.id, t.url.as_str()));
+        self.web.layout(self.hwnd, active, page_rect_px(&ctx), self.layout_page && self.grow.is_none());
+        self.save_session(false);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session(true);
     }
 
     /// Fully transparent: only the floating block (or the page window) is visible.
@@ -269,9 +382,30 @@ impl eframe::App for Aero {
     }
 }
 
+/// If Aero crashes, say so and keep the details in crash.log, instead of vanishing silently.
+fn install_crash_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log = web::data_dir().join("crash.log");
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let entry = format!("Aero {} crashed (unix time {when}): {info}\n", env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::create_dir_all(web::data_dir());
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(entry.as_bytes())
+        });
+        default(info);
+        platform::message(
+            "Aero closed because of a problem",
+            &format!("Sorry. Your tabs are saved and will come back when you open Aero again.\n\nDetails: {}", log.display()),
+        );
+    }));
+}
+
 fn main() -> eframe::Result {
-    // Chromium starts this same exe for its helper processes; those stop here.
-    if let Some(code) = web::init() {
+    install_crash_log();
+    #[cfg(windows)]
+    if let Some(code) = install::run_if_asked() {
         std::process::exit(code);
     }
     let demo = std::env::args().any(|a| a == "--demo");
@@ -281,10 +415,9 @@ fn main() -> eframe::Result {
             .with_app_id("aero")
             .with_inner_size([theme::WINDOW_W, theme::WINDOW_H])
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/aero-64.rgba").to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
-    let result = eframe::run_native("Aero", options, Box::new(move |cc| Ok(Box::new(Aero::new(cc, demo)))));
-    web::shutdown();
-    result
+    eframe::run_native("Aero", options, Box::new(move |cc| Ok(Box::new(Aero::new(cc, demo)))))
 }

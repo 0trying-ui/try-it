@@ -1,0 +1,195 @@
+//! Ad, tracker and cookie-banner blocking: Brave's adblock engine with the EasyList lists.
+//! The lists are downloaded (not shipped, so Aero stays small), refreshed every few days and
+//! turned into a ready-made engine file, so a normal start only has to load that file.
+#![cfg_attr(not(windows), allow(dead_code))] // pages (and so blocking) are Windows-only for now
+
+use adblock::lists::ParseOptions;
+use adblock::request::Request;
+use adblock::{Engine, FilterSet};
+use aero_core::address::display_parts;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Ads, trackers, cookie banners.
+const LISTS: [(&str, &str); 3] = [
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+    ("cookies.txt", "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"),
+];
+const REFRESH: Duration = Duration::from_secs(4 * 24 * 3600);
+const ENGINE_FILE: &str = "engine.dat";
+const OFF_FILE: &str = "off-sites.txt";
+
+pub struct Blocker {
+    engine: Option<Engine>,
+    /// Sites where the user turned blocking off.
+    off: HashSet<String>,
+    dir: PathBuf,
+}
+
+impl Blocker {
+    pub fn new(dir: PathBuf) -> Self {
+        let off = fs::read_to_string(dir.join(OFF_FILE))
+            .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        Self { engine: None, off, dir }
+    }
+
+    /// Takes an engine made by [`load_in_background`].
+    pub fn load(&mut self, bytes: &[u8]) {
+        let mut engine = Engine::default();
+        if engine.deserialize(bytes).is_ok() {
+            self.engine = Some(engine);
+        }
+    }
+
+    pub fn is_off(&self, page_url: &str) -> bool {
+        self.off.contains(&display_parts(page_url).0)
+    }
+
+    /// Turns blocking off for the page's site, or back on. Returns whether it is now off.
+    pub fn toggle(&mut self, page_url: &str) -> bool {
+        let site = display_parts(page_url).0;
+        let now_off = !self.off.remove(&site);
+        if now_off {
+            self.off.insert(site);
+        }
+        let mut list: Vec<&str> = self.off.iter().map(String::as_str).collect();
+        list.sort_unstable();
+        let _ = write_atomic(&self.dir.join(OFF_FILE), list.join("\n").as_bytes());
+        now_off
+    }
+
+    /// `kind` is an adblock request type: "script", "image", "subdocument", "xmlhttprequest"...
+    pub fn should_block(&self, url: &str, page_url: &str, kind: &str) -> bool {
+        let Some(engine) = &self.engine else { return false };
+        if self.is_off(page_url) {
+            return false;
+        }
+        Request::new(url, page_url, kind, "get").is_ok_and(|r| engine.check_network_request(&r).should_block())
+    }
+
+    /// CSS hiding ads and cookie banners on the page. `first` adds the rules written for this
+    /// site; `classes` and `ids` are the ones found on the page, for the general rules.
+    pub fn cosmetic_css(&self, page_url: &str, classes: &[&str], ids: &[&str], first: bool) -> String {
+        let Some(engine) = &self.engine else { return String::new() };
+        if self.is_off(page_url) {
+            return String::new();
+        }
+        let res = engine.url_cosmetic_resources(page_url);
+        let mut selectors: Vec<String> = if first { res.hide_selectors.into_iter().collect() } else { Vec::new() };
+        if !res.generichide {
+            selectors.extend(engine.hidden_class_id_selectors(classes, ids, &res.exceptions));
+        }
+        // One rule per selector: a browser drops a whole rule when one selector in it is invalid.
+        selectors.iter().map(|s| format!("{s}{{display:none!important}}\n")).collect()
+    }
+}
+
+/// Gets an engine ready off the UI thread and hands it over as bytes: the saved one first (fast),
+/// then a fresh one whenever the lists were re-downloaded.
+pub fn load_in_background(dir: PathBuf, send: impl Fn(Vec<u8>) + Send + 'static) {
+    std::thread::spawn(move || {
+        let _ = fs::create_dir_all(&dir);
+        let saved = fs::read(dir.join(ENGINE_FILE)).ok();
+        let stale: Vec<_> = LISTS.iter().filter(|(file, _)| is_stale(&dir.join(file))).collect();
+        if let Some(bytes) = saved.clone() {
+            send(bytes);
+            if stale.is_empty() {
+                return;
+            }
+            // Let the window and the first page start before the network and CPU work.
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let mut fresh = false;
+        for (file, url) in &stale {
+            fresh |= download(url, &dir.join(file));
+        }
+        if saved.is_some() && !fresh {
+            return; // offline: keep the saved engine
+        }
+        let mut set = FilterSet::new(false);
+        let mut any = false;
+        for (file, _) in LISTS {
+            if let Ok(text) = fs::read_to_string(dir.join(file)) {
+                set.add_filter_list(text, ParseOptions::default());
+                any = true;
+            }
+        }
+        if any {
+            let bytes = Engine::new_with_filter_set(set).serialize();
+            let _ = write_atomic(&dir.join(ENGINE_FILE), &bytes);
+            send(bytes);
+        }
+    });
+}
+
+fn is_stale(file: &Path) -> bool {
+    let age = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    age.is_none_or(|a| a > REFRESH)
+}
+
+/// curl.exe comes with Windows 10 and 11, so Aero needs no web library of its own for this.
+fn download(url: &str, to: &Path) -> bool {
+    let part = to.with_extension("part");
+    // Windows' own copy, not whatever curl.exe sits next to Aero or on PATH.
+    let curl = std::env::var_os("SystemRoot").map_or("curl.exe".into(), |root| Path::new(&root).join(r"System32\curl.exe"));
+    let mut cmd = std::process::Command::new(curl);
+    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "90", "--max-filesize", "30000000", "-o"])
+        .arg(&part)
+        .arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
+    }
+    let ok = cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&part).is_ok_and(|m| m.len() > 10_000);
+    let ok = ok && fs::rename(&part, to).is_ok();
+    let _ = fs::remove_file(&part);
+    ok
+}
+
+/// Writes next to the file first, then swaps it in, so a crash never leaves half a file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocker(rules: &str) -> Blocker {
+        let dir = std::env::temp_dir().join(format!("aero-blocker-test-{}", std::process::id()));
+        let mut set = FilterSet::new(false);
+        set.add_filter_list(rules.to_owned(), ParseOptions::default());
+        let mut b = Blocker::new(dir);
+        b.off.clear();
+        b.load(&Engine::new_with_filter_set(set).serialize());
+        b
+    }
+
+    #[test]
+    fn blocks_listed_requests_and_respects_off_sites() {
+        let mut b = blocker("||ads.example.net^\n##.cookie-banner\nnews.example.com##.promo");
+        let page = "https://news.example.com/story";
+        assert!(b.should_block("https://ads.example.net/a.js", page, "script"));
+        assert!(!b.should_block("https://cdn.example.org/app.js", page, "script"));
+
+        let css = b.cosmetic_css(page, &["cookie-banner", "content"], &[], true);
+        assert!(css.contains(".cookie-banner{display:none!important}"), "{css}");
+        assert!(css.contains(".promo{display:none!important}"), "{css}");
+
+        assert!(b.toggle(page));
+        assert!(!b.should_block("https://ads.example.net/a.js", page, "script"));
+        assert!(b.cosmetic_css(page, &["cookie-banner"], &[], true).is_empty());
+        assert!(!b.toggle(page));
+        let _ = fs::remove_dir_all(&b.dir);
+    }
+}

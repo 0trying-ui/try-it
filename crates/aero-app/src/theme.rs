@@ -42,6 +42,8 @@ pub const PILL_W: f32 = 300.0;
 /// With a page open the window grows to this share of the screen, centred.
 pub const PAGE_SCREEN_SHARE: f32 = 0.8;
 pub const GROW_SECS: f32 = 0.28;
+/// Tabs sliding to new places, growing in, and the active highlight moving.
+pub const TAB_SECS: f32 = 0.16;
 
 pub const WINDOW_W: f32 = BLOCK_W + 2.0 * PAD;
 pub const WINDOW_H: f32 = PAD + BAR_H + STRIP_H + PAD + 8.0;
@@ -125,7 +127,7 @@ impl Palette {
         Palette {
             row,
             text: ink,
-            dim: mix(0.55),
+            dim: mix(0.65), // still 4.5:1 or better on white and on near-black
             glyph: mix(0.8),
             line: mix(0.1),
             active: mix(0.1),
@@ -146,5 +148,22 @@ mod tests {
         assert_eq!(Palette::on(Color32::WHITE).text, rgb(BAR_FILL));
         assert_eq!(Palette::on(rgb(0x0D1117)).text, rgb(TAB_ACTIVE_TEXT));
         assert_eq!(Palette::on(rgb(STRIP_FILL)).active, rgb(TAB_ACTIVE_FILL));
+        // Dim text (inactive tabs, "12 blocked") stays readable: WCAG 4.5:1 for small text.
+        for row in [Color32::WHITE, rgb(0xF6F8FA), rgb(0x0D1117), Color32::BLACK, rgb(STRIP_FILL)] {
+            let p = Palette::on(row);
+            assert!(contrast(p.dim, row) >= 4.5, "{row:?}: {}", contrast(p.dim, row));
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let ch = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 }

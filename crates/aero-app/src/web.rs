@@ -1,21 +1,39 @@
-//! Web pages through Chromium (CEF). Each tab with a page gets its own Chromium
-//! child window inside Aero's window; only the active tab's is shown.
-//! CEF runs its own UI thread (`multi_threaded_message_loop`), so nothing here pumps messages.
+//! Web pages through WebView2, the engine already built into Windows (Edge's), so Aero itself
+//! stays a few MB and shares memory with the rest of the system. Each tab with a page gets its
+//! own WebView2 inside Aero's window; only the active one is shown. WebView2 calls back on the
+//! UI thread while Windows messages are handled: callbacks only note what happened (or answer
+//! at once when they must, like the ad blocker), and `Web` acts on the notes each frame.
 //! Windows only for now; elsewhere `Web` does nothing, so the app still builds and runs.
 
 use aero_core::tabs::TabId;
+use eframe::egui;
 
-/// What a page reported, delivered to the app on its next frame.
+/// What the pages reported, for the app to act on.
 pub enum WebEvent {
     Title(TabId, String),
     Address(TabId, String),
-    CanGoBack(TabId, bool),
+    History { tab: TabId, back: bool },
+    Loading(TabId, bool),
+    /// The colour along the page's top edge, for the top row.
+    Color(TabId, [u8; 3]),
+    /// Requests blocked on the tab's current page.
+    Blocked(TabId, u32),
+    /// A page opened a new window (a link with target=_blank, a sign-in popup): open it as a tab
+    /// with [`Web::adopt`].
+    Popup(PopupId, String),
+    /// "Go back" on an Aero page in a tab that has nothing to go back to: close the tab.
+    Leave(TabId),
     /// One of Aero's shortcuts, pressed while the page had the keyboard.
-    Key(eframe::egui::Modifiers, eframe::egui::Key),
+    Key(egui::Modifiers, egui::Key),
+    /// WebView2 is missing or won't start; pages can't open.
+    EngineMissing(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PopupId(u64);
+
 /// Area for the page, in physical pixels inside Aero's window.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PxRect {
     pub x: i32,
     pub y: i32,
@@ -23,311 +41,961 @@ pub struct PxRect {
     pub h: i32,
 }
 
+/// Aero's shortcut for a key pressed inside a page (Windows virtual-key codes), if it is one.
+pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Modifiers, egui::Key)> {
+    use egui::Key;
+    let key = match (ctrl, alt, vk) {
+        (false, true, 0x25) => Key::ArrowLeft,
+        (false, true, 0x27) => Key::ArrowRight,
+        (false, false, 0x74) => Key::F5,
+        (true, false, 0x09) => Key::Tab,
+        (true, false, 0x4C) => Key::L,
+        (true, false, 0x52) => Key::R,
+        (true, false, 0x54) => Key::T,
+        (true, false, 0x57) => Key::W,
+        (true, false, 0x31..=0x39) => Key::from_name(&(vk - 0x30).to_string())?,
+        _ => return None,
+    };
+    Some((egui::Modifiers { alt, ctrl, shift, mac_cmd: false, command: ctrl }, key))
+}
+
+/// Where Aero keeps its data: `%LOCALAPPDATA%\Aero`.
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Aero")
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
 #[cfg(windows)]
 mod imp {
-    use super::{PxRect, WebEvent};
+    use super::{data_dir, PopupId, PxRect, WebEvent};
+    use crate::blocker::{self, Blocker};
+    use crate::pages::{self, Problem};
+    use aero_core::address::display_parts;
     use aero_core::tabs::TabId;
-    use cef::*;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
-    };
+    use eframe::egui;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::*;
+    use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 
-    /// Runs Chromium's helper processes (renderer, GPU...), which start this same exe.
-    /// Returns `Some(exit code)` in a helper process; the caller must exit with it.
-    /// In the main process it starts Chromium and returns `None`.
-    pub fn init() -> Option<i32> {
-        let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
-        let args = cef::args::Args::new();
-        let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
-        if code >= 0 {
-            return Some(code);
-        }
-        // Profile data (cookies, logins) lives here, so you stay signed in between runs.
-        let data = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Aero\\User Data")).unwrap_or_default();
-        let settings = Settings {
-            no_sandbox: 1,
-            multi_threaded_message_loop: 1,
-            root_cache_path: CefString::from(data.as_str()),
-            cache_path: CefString::from(data.as_str()),
-            persist_session_cookies: 1,
-            background_color: 0xFF141518, // Aero's strip colour while a page loads
-            ..Default::default()
-        };
-        assert_eq!(initialize(Some(args.as_main_args()), Some(&settings), None, std::ptr::null_mut()), 1, "Chromium failed to start");
-        None
+    /// A hidden tab's page is paused after this long, and let go of entirely (its memory freed;
+    /// it loads again when you come back) after the longer time. Pages playing sound are kept.
+    const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
+    const DISCARD_AFTER: Duration = Duration::from_secs(30 * 60);
+    /// A new page is shown this long after its content starts arriving (or sooner, once it's
+    /// fully parsed): long enough to skip the blank white flash, short enough on slow sites.
+    const SHOW_AFTER: Duration = Duration::from_millis(350);
+
+    /// Runs first in every page: the top-edge colour, the ad blocker's class/id list, and the
+    /// bridge for Aero's own pages. It hides WebView2's message bridge from the page itself.
+    const PAGE_SCRIPT: &str = r#"(() => {
+  const bridge = window.chrome && window.chrome.webview;
+  if (!bridge) return;
+  const post = m => bridge.postMessage(m);
+  try { delete window.chrome.webview; } catch (_) {}
+  addEventListener('aero', e => post('page:' + String(e.detail).slice(0, 200)));
+  if (window.top !== window) return;
+
+  const rgb = c => {
+    const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(c || '');
+    return m && (m[4] === undefined || +m[4] > 0.9) ? m.slice(1, 4).map(v => Math.round(+v)).join(',') : null;
+  };
+  const colorAt = x => {
+    for (let el = document.elementFromPoint(x, 1); el; el = el.parentElement) {
+      const s = getComputedStyle(el);
+      const c = rgb(s.backgroundColor);
+      if (c) return c;
+      if (s.backgroundImage !== 'none') return null;
+    }
+    const dark = matchMedia('(prefers-color-scheme: dark)').matches &&
+      /dark/.test(getComputedStyle(document.documentElement).colorScheme);
+    return dark ? '18,18,18' : '255,255,255';
+  };
+  let sent = '', colorTimer = 0;
+  const sendColor = () => {
+    if (!document.body) return;
+    const counts = {}, w = innerWidth;
+    for (let i = 0; i < 7; i++) { const c = colorAt(4 + (w - 28) * i / 6); if (c) counts[c] = (counts[c] || 0) + 1; }
+    let best = null, n = 0;
+    for (const c in counts) if (counts[c] > n) { best = c; n = counts[c]; }
+    if (best && n >= 5 && best !== sent) { sent = best; post('color:' + best); }
+  };
+  const colorSoon = () => { if (!colorTimer) colorTimer = setTimeout(() => { colorTimer = 0; sendColor(); }, 150); };
+  addEventListener('DOMContentLoaded', sendColor);
+  addEventListener('load', sendColor);
+  addEventListener('scroll', colorSoon, { passive: true });
+  addEventListener('resize', colorSoon);
+
+  const seenClasses = new Set(), seenIds = new Set();
+  let newClasses = [], newIds = [], flushTimer = 0;
+  const note = el => {
+    if (el.id && !seenIds.has(el.id)) { seenIds.add(el.id); newIds.push(el.id); }
+    if (el.classList) for (const c of el.classList) if (!seenClasses.has(c)) { seenClasses.add(c); newClasses.push(c); }
+  };
+  const scan = root => { note(root); for (const el of root.querySelectorAll('[id],[class]')) note(el); };
+  const flush = () => {
+    if (!newClasses.length && !newIds.length) return;
+    post('cosmetic:0\n' + newClasses.splice(0, 3000).join(' ') + '\n' + newIds.splice(0, 3000).join(' '));
+    if (newClasses.length || newIds.length) setTimeout(flush, 50);
+  };
+  post('cosmetic:1\n\n');
+  addEventListener('DOMContentLoaded', () => {
+    scan(document.documentElement);
+    flush();
+    new MutationObserver(list => {
+      for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) scan(n);
+      if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = 0; flush(); colorSoon(); }, 300);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  });
+})();"#;
+
+    /// What WebView2 reported, acted on at the next frame.
+    enum Note {
+        EnvReady(ICoreWebView2Environment),
+        EnvFailed(String),
+        Created(TabId, ICoreWebView2Controller),
+        CreateFailed(TabId),
+        App(WebEvent),
+        Source(TabId, String),
+        Started(TabId),
+        /// The page's content started arriving.
+        Content(TabId),
+        /// The page has something to show.
+        Ready(TabId),
+        Finished(TabId, bool, COREWEBVIEW2_WEB_ERROR_STATUS),
+        Message(TabId, String),
+        RendererGone(TabId),
+        BrowserGone,
+        Popup(PopupId, String, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral),
     }
 
-    pub fn shutdown() {
-        cef::shutdown();
-    }
-
-    /// CEF objects are reference-counted and thread-safe; the calls Aero makes on them
-    /// (load_url, close_browser, window_handle) are allowed from any browser-process thread.
-    struct SendBrowser(Browser);
-    unsafe impl Send for SendBrowser {}
-
-    #[derive(Default)]
+    /// Shared with the callbacks.
     struct Shared {
-        events: Mutex<Vec<WebEvent>>,
-        created: Mutex<Vec<(TabId, SendBrowser)>>,
+        notes: RefCell<Vec<Note>>,
+        ctx: egui::Context,
+        blocker: RefCell<Blocker>,
+        /// The page each tab shows or is loading; the ad blocker's rules depend on it.
+        page: RefCell<HashMap<TabId, String>>,
+        blocked: RefCell<HashMap<TabId, u32>>,
+        /// Sites the user chose to visit despite a bad certificate, until Aero closes.
+        cert_ok: RefCell<HashSet<String>>,
+        /// Tabs whose page was just stopped for a bad certificate.
+        cert_stopped: RefCell<HashSet<TabId>>,
+        next_popup: Cell<u64>,
+    }
+
+    impl Shared {
+        fn note(&self, n: Note) {
+            self.notes.borrow_mut().push(n);
+            self.ctx.request_repaint();
+        }
+    }
+
+    enum Env {
+        Off,
+        Starting,
+        Ready(ICoreWebView2Environment),
+        Failed,
+    }
+
+    enum Pending {
+        Url(String),
+        Popup(ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral),
+    }
+
+    struct View {
+        controller: ICoreWebView2Controller,
+        webview: ICoreWebView2,
+        /// Has had something to show; until then Aero's own backdrop shows, not a blank page.
+        ready: bool,
+        content_at: Option<Instant>,
+        shown: bool,
+        bounds: Option<PxRect>,
+        hidden_since: Instant,
+        suspended: bool,
+        /// The address and problem of the Aero page now showing instead of the site.
+        problem: Option<(String, Problem)>,
     }
 
     pub struct Web {
-        shared: Arc<Shared>,
-        ctx: eframe::egui::Context,
-        browsers: HashMap<TabId, Browser>,
-        /// Tabs whose browser is still being created, with the URL to load once it exists.
-        creating: HashMap<TabId, String>,
-        last: Option<(Option<TabId>, PxRect, bool)>,
+        shared: Rc<Shared>,
+        env: Env,
+        parent: isize,
+        views: HashMap<TabId, View>,
+        pending: HashMap<TabId, Pending>,
+        starting: HashSet<TabId>,
+        popups: HashMap<PopupId, (ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>,
+        /// Secret word for Aero's own pages, so web pages can't press their buttons.
+        token: String,
+        filters: mpsc::Receiver<Vec<u8>>,
     }
 
     impl Web {
-        pub fn new(ctx: &eframe::egui::Context) -> Self {
-            Self { shared: Arc::default(), ctx: ctx.clone(), browsers: HashMap::new(), creating: HashMap::new(), last: None }
+        pub fn new(ctx: &egui::Context) -> Self {
+            let dir = data_dir().join("Filters");
+            let (tx, filters) = mpsc::channel();
+            let wake = ctx.clone();
+            blocker::load_in_background(dir.clone(), move |bytes| {
+                let _ = tx.send(bytes);
+                wake.request_repaint();
+            });
+            let shared = Rc::new(Shared {
+                notes: RefCell::default(),
+                ctx: ctx.clone(),
+                blocker: RefCell::new(Blocker::new(dir)),
+                page: RefCell::default(),
+                blocked: RefCell::default(),
+                cert_ok: RefCell::default(),
+                cert_stopped: RefCell::default(),
+                next_popup: Cell::new(1),
+            });
+            Self {
+                shared,
+                env: Env::Off,
+                parent: 0,
+                views: HashMap::new(),
+                pending: HashMap::new(),
+                starting: HashSet::new(),
+                popups: HashMap::new(),
+                token: secret(),
+                filters,
+            }
         }
 
-        /// Opens `url` in `tab`, creating the tab's Chromium window inside `parent` if needed.
-        pub fn navigate(&mut self, parent: isize, tab: TabId, url: &str, rect: PxRect) {
-            if let Some(b) = self.browsers.get(&tab) {
-                if let Some(frame) = b.main_frame() {
-                    frame.load_url(Some(&CefString::from(url)));
+        /// Starts the engine before the first page is asked for (while the user types), so
+        /// that page opens sooner. Until then Aero runs no engine at all.
+        pub fn warm_up(&mut self) {
+            if matches!(self.env, Env::Off) {
+                self.start_env();
+            }
+        }
+
+        fn start_env(&mut self) {
+            self.env = Env::Starting;
+            let shared = self.shared.clone();
+            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+                match (result, env) {
+                    (Ok(()), Some(env)) => shared.note(Note::EnvReady(env)),
+                    (result, _) => shared.note(Note::EnvFailed(format!("{result:?}"))),
+                }
+                Ok(())
+            }));
+            let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
+            let folder = HSTRING::from(data_dir().join("WebView").as_os_str());
+            let started = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &folder, &options, &handler) };
+            if let Err(e) = started {
+                self.env = Env::Failed;
+                self.shared.note(Note::App(WebEvent::EngineMissing(e.message())));
+            }
+        }
+
+        pub fn navigate(&mut self, parent: isize, tab: TabId, url: &str) {
+            self.parent = parent;
+            self.shared.page.borrow_mut().insert(tab, url.to_owned());
+            if let Some(v) = self.views.get_mut(&tab) {
+                v.problem = None;
+                unsafe {
+                    let _ = v.webview.Navigate(&HSTRING::from(url));
+                    let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                 }
                 return;
             }
-            if let Some(pending) = self.creating.get_mut(&tab) {
-                *pending = url.to_owned();
+            self.pending.insert(tab, Pending::Url(url.to_owned()));
+            self.create(tab);
+        }
+
+        /// Opens a page's new window (see [`WebEvent::Popup`]) in `tab`.
+        pub fn adopt(&mut self, popup: PopupId, tab: TabId) {
+            if let Some((args, deferral)) = self.popups.remove(&popup) {
+                self.pending.insert(tab, Pending::Popup(args, deferral));
+                self.create(tab);
+            }
+        }
+
+        fn create(&mut self, tab: TabId) {
+            let env = match &self.env {
+                Env::Ready(env) => env.clone(),
+                Env::Off => return self.start_env(), // pending tabs are made once it's ready
+                Env::Starting | Env::Failed => return,
+            };
+            if self.parent == 0 || !self.starting.insert(tab) {
                 return;
             }
-            self.creating.insert(tab, url.to_owned());
-            let bounds = Rect { x: rect.x, y: rect.y, width: rect.w, height: rect.h };
-            let mut info = WindowInfo::default().set_as_child(sys::HWND(parent as *mut _), &bounds);
-            // Plain page, no Chrome UI: Chrome style opens its own windows on Ctrl+T and restores them on the next start.
-            info.runtime_style = sys::cef_runtime_style_t::CEF_RUNTIME_STYLE_ALLOY.into();
-            let mut client = AeroClient::new(tab, self.shared.clone(), self.ctx.clone());
-            browser_host_create_browser(
-                Some(&info),
-                Some(&mut client),
-                Some(&CefString::from(url)),
-                Some(&BrowserSettings::default()),
-                None,
-                None,
-            );
+            let shared = self.shared.clone();
+            let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+                match (result, controller) {
+                    (Ok(()), Some(c)) => shared.note(Note::Created(tab, c)),
+                    _ => shared.note(Note::CreateFailed(tab)),
+                }
+                Ok(())
+            }));
+            if unsafe { env.CreateCoreWebView2Controller(HWND(self.parent as _), &handler) }.is_err() {
+                self.starting.remove(&tab);
+            }
+        }
+
+        fn created(&mut self, tab: TabId, controller: ICoreWebView2Controller) {
+            self.starting.remove(&tab);
+            let Some(pending) = self.pending.remove(&tab) else {
+                let _ = unsafe { controller.Close() }; // the tab was closed meanwhile
+                return;
+            };
+            let Ok(webview) = (unsafe { controller.CoreWebView2() }) else { return };
+            let Env::Ready(env) = &self.env else { return };
+            if let Err(e) = unsafe { wire(&self.shared, env, tab, &controller, &webview) } {
+                eprintln!("aero: setting up a page failed: {e:?}");
+            }
+            unsafe {
+                let _ = controller.SetIsVisible(false);
+                match pending {
+                    Pending::Url(url) => {
+                        let _ = webview.Navigate(&HSTRING::from(url));
+                    }
+                    Pending::Popup(args, deferral) => {
+                        let _ = args.SetNewWindow(&webview);
+                        let _ = args.SetHandled(true);
+                        let _ = deferral.Complete();
+                    }
+                }
+            }
+            let view = View {
+                controller,
+                webview,
+                ready: false,
+                content_at: None,
+                shown: false,
+                bounds: None,
+                hidden_since: Instant::now(),
+                suspended: false,
+                problem: None,
+            };
+            self.views.insert(tab, view);
         }
 
         pub fn close(&mut self, tab: TabId) {
-            self.creating.remove(&tab);
-            if let Some(b) = self.browsers.remove(&tab) {
-                if let Some(host) = b.host() {
-                    host.close_browser(1);
-                }
+            self.pending.remove(&tab);
+            if let Some(v) = self.views.remove(&tab) {
+                let _ = unsafe { v.controller.Close() };
             }
+            self.shared.page.borrow_mut().remove(&tab);
+            self.shared.blocked.borrow_mut().remove(&tab);
         }
 
-        /// Call every frame: shows the active tab's page at `rect` (when `visible`) and hides the rest.
-        pub fn layout(&mut self, active: Option<TabId>, rect: PxRect, visible: bool) {
-            let mut changed = false;
-            for (tab, SendBrowser(b)) in self.shared.created.lock().unwrap().drain(..) {
-                match self.creating.remove(&tab) {
-                    Some(url) => {
-                        // The user may have typed a new address while this was being created.
-                        if b.main_frame().is_some_and(|f| CefString::from(&f.url()).to_string() != url) {
-                            b.main_frame().unwrap().load_url(Some(&CefString::from(url.as_str())));
+        /// Call every frame: shows the active tab's page at `rect` (when `visible`) and hides
+        /// the rest. The active tab's page is made here when it has none yet: a tab restored
+        /// from last time, one let go of to save memory, or after the engine restarted.
+        pub fn layout(&mut self, parent: isize, active: Option<(TabId, &str)>, rect: PxRect, visible: bool) {
+            self.parent = parent;
+            if let Some((tab, url)) = active {
+                if visible && !url.is_empty() && !self.views.contains_key(&tab) && !self.pending.contains_key(&tab) {
+                    self.shared.page.borrow_mut().insert(tab, url.to_owned());
+                    self.pending.insert(tab, Pending::Url(url.to_owned()));
+                }
+                if self.pending.contains_key(&tab) {
+                    self.create(tab);
+                }
+            }
+            let now = Instant::now();
+            let active = active.map(|a| a.0);
+            let mut discard = Vec::new();
+            for (&tab, v) in self.views.iter_mut() {
+                v.ready |= v.content_at.is_some_and(|t| t.elapsed() >= SHOW_AFTER);
+                unsafe {
+                    if visible && active == Some(tab) && v.ready {
+                        if v.bounds != Some(rect) {
+                            let r = RECT { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h };
+                            let _ = v.controller.SetBounds(r);
+                            v.bounds = Some(rect);
                         }
-                        self.browsers.insert(tab, b);
-                        changed = true;
+                        if !v.shown {
+                            if v.suspended {
+                                if let Ok(w3) = v.webview.cast::<ICoreWebView2_3>() {
+                                    let _ = w3.Resume();
+                                }
+                                v.suspended = false;
+                            }
+                            memory_target(&v.webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                            let _ = v.controller.SetIsVisible(true);
+                            let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            v.shown = true;
+                        }
+                        v.hidden_since = now;
+                        continue;
                     }
-                    None => {
-                        // Tab was closed before its page finished starting.
-                        if let Some(host) = b.host() {
-                            host.close_browser(1);
+                    if v.shown {
+                        let _ = v.controller.SetIsVisible(false);
+                        memory_target(&v.webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                        v.shown = false;
+                        v.hidden_since = now;
+                    }
+                    if active == Some(tab) {
+                        continue; // only background tabs sleep
+                    }
+                    let hidden = now - v.hidden_since;
+                    if hidden > SUSPEND_AFTER && !v.suspended && !playing_audio(&v.webview) {
+                        if let Ok(w3) = v.webview.cast::<ICoreWebView2_3>() {
+                            let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                            v.suspended = w3.TrySuspend(&done).is_ok();
                         }
+                    }
+                    if hidden > DISCARD_AFTER && !playing_audio(&v.webview) {
+                        discard.push(tab);
                     }
                 }
             }
-            if !changed && self.last == Some((active, rect, visible)) {
-                return;
-            }
-            self.last = Some((active, rect, visible));
-            for (tab, b) in &self.browsers {
-                let Some(hwnd) = b.host().map(|h| h.window_handle()) else { continue };
-                let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
-                unsafe {
-                    if visible && Some(*tab) == active {
-                        SetWindowPos(hwnd, std::ptr::null_mut(), rect.x, rect.y, rect.w, rect.h, SWP_NOZORDER | SWP_NOACTIVATE);
-                        ShowWindow(hwnd, SW_SHOWNA);
-                    } else {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
+            for tab in discard {
+                if let Some(v) = self.views.remove(&tab) {
+                    let _ = unsafe { v.controller.Close() };
                 }
             }
         }
 
         pub fn events(&mut self) -> Vec<WebEvent> {
-            std::mem::take(&mut *self.shared.events.lock().unwrap())
+            while let Ok(bytes) = self.filters.try_recv() {
+                self.shared.blocker.borrow_mut().load(&bytes);
+            }
+            let notes = std::mem::take(&mut *self.shared.notes.borrow_mut());
+            let mut out = Vec::new();
+            for note in notes {
+                match note {
+                    Note::EnvReady(env) => {
+                        self.env = Env::Ready(env);
+                        let waiting: Vec<TabId> = self.pending.keys().copied().collect();
+                        for tab in waiting {
+                            self.create(tab);
+                        }
+                    }
+                    Note::EnvFailed(why) => {
+                        self.env = Env::Failed;
+                        out.push(WebEvent::EngineMissing(why));
+                    }
+                    Note::Created(tab, controller) => self.created(tab, controller),
+                    Note::CreateFailed(tab) => {
+                        self.starting.remove(&tab);
+                    }
+                    Note::App(event) => out.push(event),
+                    Note::Source(tab, url) => {
+                        // Aero's own pages load as about:blank; keep showing the address they stand for.
+                        let url = match self.views.get(&tab).and_then(|v| v.problem.as_ref()) {
+                            Some((failed, _)) if url == "about:blank" => failed.clone(),
+                            _ => {
+                                self.shared.page.borrow_mut().insert(tab, url.clone());
+                                url
+                            }
+                        };
+                        out.push(WebEvent::Address(tab, url));
+                    }
+                    Note::Started(tab) => {
+                        out.push(WebEvent::Loading(tab, true));
+                        out.push(WebEvent::Blocked(tab, 0));
+                    }
+                    Note::Content(tab) => {
+                        if let Some(v) = self.views.get_mut(&tab) {
+                            v.content_at = Some(Instant::now());
+                            self.shared.ctx.request_repaint_after(SHOW_AFTER);
+                        }
+                    }
+                    Note::Ready(tab) => {
+                        if let Some(v) = self.views.get_mut(&tab) {
+                            v.ready = true;
+                        }
+                    }
+                    Note::Finished(tab, ok, status) => {
+                        if let Some(v) = self.views.get_mut(&tab) {
+                            v.ready = true;
+                        }
+                        out.push(WebEvent::Loading(tab, false));
+                        if !ok {
+                            self.failed(tab, status);
+                        }
+                    }
+                    Note::Message(tab, msg) => self.message(tab, &msg, &mut out),
+                    Note::RendererGone(tab) => {
+                        let url = self.shared.page.borrow().get(&tab).cloned().unwrap_or_default();
+                        self.show_problem(tab, Problem::Crashed, url);
+                        out.push(WebEvent::Loading(tab, false));
+                    }
+                    Note::BrowserGone => self.restart(),
+                    Note::Popup(id, url, args, deferral) => {
+                        self.popups.insert(id, (args, deferral));
+                        out.push(WebEvent::Popup(id, url));
+                    }
+                }
+            }
+            out
+        }
+
+        /// The page failed to load: show Aero's page saying why, unless the user stopped it.
+        fn failed(&mut self, tab: TabId, status: COREWEBVIEW2_WEB_ERROR_STATUS) {
+            let url = self.shared.page.borrow().get(&tab).cloned().unwrap_or_default();
+            if url == "about:blank" || url.is_empty() {
+                return;
+            }
+            let problem = if self.shared.cert_stopped.borrow_mut().remove(&tab) {
+                Problem::Unsafe
+            } else {
+                match status {
+                    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return, // stopped, or replaced by a new address
+                    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => Problem::Unsafe,
+                    _ if !online() => Problem::Offline,
+                    _ => Problem::CantReach,
+                }
+            };
+            self.show_problem(tab, problem, url);
+        }
+
+        fn show_problem(&mut self, tab: TabId, problem: Problem, url: String) {
+            let Some(v) = self.views.get_mut(&tab) else { return };
+            let html = pages::html(problem, &url, &self.token);
+            v.problem = Some((url, problem));
+            v.ready = true;
+            let _ = unsafe { v.webview.NavigateToString(&HSTRING::from(html)) };
+        }
+
+        fn message(&mut self, tab: TabId, msg: &str, out: &mut Vec<WebEvent>) {
+            if let Some(c) = msg.strip_prefix("color:") {
+                let rgb: Vec<u8> = c.split(',').filter_map(|v| v.parse().ok()).collect();
+                if let [r, g, b] = rgb[..] {
+                    out.push(WebEvent::Color(tab, [r, g, b]));
+                }
+            } else if let Some(rest) = msg.strip_prefix("cosmetic:") {
+                self.hide_elements(tab, rest);
+            } else if let Some(action) = msg.strip_prefix("page:").and_then(|m| m.strip_prefix(self.token.as_str())).and_then(|m| m.strip_prefix(':')) {
+                let Some((url, problem)) = self.views.get(&tab).and_then(|v| v.problem.clone()) else { return };
+                match action {
+                    "retry" => self.navigate(self.parent, tab, &url),
+                    "proceed" if problem == Problem::Unsafe => {
+                        self.shared.cert_ok.borrow_mut().insert(display_parts(&url).0);
+                        self.navigate(self.parent, tab, &url);
+                    }
+                    "back" => {
+                        let v = &self.views[&tab];
+                        let mut can = BOOL(0);
+                        let _ = unsafe { v.webview.CanGoBack(&mut can) };
+                        if can.as_bool() {
+                            let _ = unsafe { v.webview.GoBack() };
+                        } else {
+                            out.push(WebEvent::Leave(tab));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Ad blocker, second half: hides ads and cookie banners the network rules can't stop.
+        fn hide_elements(&self, tab: TabId, rest: &str) {
+            if rest.len() > 400_000 {
+                return;
+            }
+            let mut parts = rest.splitn(3, '\n');
+            let first = parts.next() == Some("1");
+            let classes: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
+            let ids: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
+            let Some(page) = self.shared.page.borrow().get(&tab).cloned() else { return };
+            let css = self.shared.blocker.borrow().cosmetic_css(&page, &classes, &ids, first);
+            let (Some(v), false) = (self.views.get(&tab), css.is_empty()) else { return };
+            let script = format!(
+                "(()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}})()",
+                js_string(&css)
+            );
+            let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = unsafe { v.webview.ExecuteScript(&HSTRING::from(script), &done) };
+        }
+
+        /// The engine's main process ended (crash or update): start it again, and remake
+        /// pages as their tabs are shown.
+        fn restart(&mut self) {
+            if self.views.is_empty() && !matches!(self.env, Env::Ready(_)) {
+                return; // already restarting
+            }
+            for (_, v) in self.views.drain() {
+                let _ = unsafe { v.controller.Close() };
+            }
+            self.starting.clear();
+            self.env = Env::Off;
         }
 
         pub fn back(&mut self, tab: TabId) {
-            if let Some(b) = self.browsers.get(&tab) {
-                b.go_back();
+            if let Some(v) = self.views.get(&tab) {
+                let _ = unsafe { v.webview.GoBack() };
             }
+        }
+
+        pub fn forward(&mut self, tab: TabId) {
+            if let Some(v) = self.views.get(&tab) {
+                let _ = unsafe { v.webview.GoForward() };
+            }
+        }
+
+        pub fn reload(&mut self, tab: TabId) {
+            let retry = self.views.get(&tab).and_then(|v| v.problem.as_ref().map(|p| p.0.clone()));
+            match (retry, self.views.get(&tab)) {
+                (Some(url), _) => self.navigate(self.parent, tab, &url),
+                (None, Some(v)) => {
+                    let _ = unsafe { v.webview.Reload() };
+                }
+                _ => {}
+            }
+        }
+
+        pub fn blocking_off(&self, url: &str) -> bool {
+            self.shared.blocker.borrow().is_off(url)
+        }
+
+        /// Turns the ad blocker off for the tab's site (or back on) and reloads the page.
+        pub fn toggle_blocking(&mut self, tab: TabId, url: &str) {
+            self.shared.blocker.borrow_mut().toggle(url);
+            self.reload(tab);
         }
     }
 
     impl Drop for Web {
         fn drop(&mut self) {
-            for b in self.browsers.values() {
-                if let Some(host) = b.host() {
-                    host.close_browser(1);
+            for (_, v) in self.views.drain() {
+                let _ = unsafe { v.controller.Close() };
+            }
+        }
+    }
+
+    /// Settings and event handlers for a new page.
+    unsafe fn wire(
+        shared: &Rc<Shared>,
+        env: &ICoreWebView2Environment,
+        tab: TabId,
+        controller: &ICoreWebView2Controller,
+        webview: &ICoreWebView2,
+    ) -> windows::core::Result<()> {
+        let mut token = 0i64;
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
+        }
+        // Offer to save passwords and fill in forms, like any browser.
+        if let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile6>()) {
+            let _ = profile.SetIsPasswordAutosaveEnabled(true);
+            let _ = profile.SetIsGeneralAutofillEnabled(true);
+        }
+        let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(PAGE_SCRIPT), &added)?;
+
+        let s = shared.clone();
+        let h = DocumentTitleChangedEventHandler::create(Box::new(move |wv, _| {
+            if let Some(wv) = wv {
+                let mut p = PWSTR::null();
+                wv.DocumentTitle(&mut p)?;
+                s.note(Note::App(WebEvent::Title(tab, take_pwstr(p))));
+            }
+            Ok(())
+        }));
+        webview.add_DocumentTitleChanged(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = SourceChangedEventHandler::create(Box::new(move |wv, _| {
+            if let Some(wv) = wv {
+                let mut p = PWSTR::null();
+                wv.Source(&mut p)?;
+                s.note(Note::Source(tab, take_pwstr(p)));
+            }
+            Ok(())
+        }));
+        webview.add_SourceChanged(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = HistoryChangedEventHandler::create(Box::new(move |wv, _| {
+            if let Some(wv) = wv {
+                let mut back = BOOL(0);
+                wv.CanGoBack(&mut back)?;
+                s.note(Note::App(WebEvent::History { tab, back: back.as_bool() }));
+            }
+            Ok(())
+        }));
+        webview.add_HistoryChanged(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut p = PWSTR::null();
+                args.Uri(&mut p)?;
+                s.page.borrow_mut().insert(tab, take_pwstr(p));
+                s.blocked.borrow_mut().insert(tab, 0);
+                s.note(Note::Started(tab));
+            }
+            Ok(())
+        }));
+        webview.add_NavigationStarting(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+            s.note(Note::Content(tab));
+            Ok(())
+        }));
+        webview.add_ContentLoading(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+            s.note(Note::Ready(tab));
+            Ok(())
+        }));
+        webview.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut ok = BOOL(0);
+                args.IsSuccess(&mut ok)?;
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                args.WebErrorStatus(&mut status)?;
+                s.note(Note::Finished(tab, ok.as_bool(), status));
+            }
+            Ok(())
+        }));
+        webview.add_NavigationCompleted(&h, &mut token)?;
+
+        let s = shared.clone();
+        let h = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut p = PWSTR::null();
+                if args.TryGetWebMessageAsString(&mut p).is_ok() {
+                    s.note(Note::Message(tab, take_pwstr(p)));
                 }
             }
-        }
-    }
+            Ok(())
+        }));
+        webview.add_WebMessageReceived(&h, &mut token)?;
 
-    wrap_client! {
-        struct AeroClient {
-            tab: TabId,
-            shared: Arc<Shared>,
-            ctx: eframe::egui::Context,
-        }
-
-        impl Client {
-            fn display_handler(&self) -> Option<DisplayHandler> {
-                Some(AeroDisplay::new(self.tab, self.shared.clone(), self.ctx.clone()))
+        let s = shared.clone();
+        let h = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                // WebView2 has Edge's popup blocker off: only windows the user clicked for may open.
+                let mut clicked = BOOL(0);
+                args.IsUserInitiated(&mut clicked)?;
+                if !clicked.as_bool() {
+                    return args.SetHandled(true);
+                }
+                let mut p = PWSTR::null();
+                args.Uri(&mut p)?;
+                let id = PopupId(s.next_popup.get());
+                s.next_popup.set(id.0 + 1);
+                let deferral = args.GetDeferral()?;
+                s.note(Note::Popup(id, take_pwstr(p), args, deferral));
             }
+            Ok(())
+        }));
+        webview.add_NewWindowRequested(&h, &mut token)?;
 
-            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-                Some(AeroLifeSpan::new(self.tab, self.shared.clone(), self.ctx.clone()))
-            }
-
-            fn load_handler(&self) -> Option<LoadHandler> {
-                Some(AeroLoad::new(self.tab, self.shared.clone(), self.ctx.clone()))
-            }
-
-            fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-                Some(AeroKeys::new(self.shared.clone(), self.ctx.clone()))
-            }
-        }
-    }
-
-    /// Aero's shortcut for this key press, if it is one (Windows virtual-key codes).
-    fn aero_shortcut(e: &KeyEvent) -> Option<(eframe::egui::Modifiers, eframe::egui::Key)> {
-        use eframe::egui::{Key, Modifiers};
-        let (shift, ctrl, alt) = (e.modifiers & 2 != 0, e.modifiers & 4 != 0, e.modifiers & 8 != 0);
-        let key = match (ctrl, alt, e.windows_key_code) {
-            (false, true, 0x25) => Key::ArrowLeft,
-            (true, false, 0x09) => Key::Tab,
-            (true, false, 0x4C) => Key::L,
-            (true, false, 0x54) => Key::T,
-            (true, false, 0x57) => Key::W,
-            (true, false, 0x31..=0x39) => Key::from_name(&((e.windows_key_code - 0x30).to_string()))?,
-            _ => return None,
-        };
-        Some((Modifiers { alt, ctrl, shift, mac_cmd: false, command: ctrl }, key))
-    }
-
-    wrap_keyboard_handler! {
-        struct AeroKeys {
-            shared: Arc<Shared>,
-            ctx: eframe::egui::Context,
-        }
-
-        impl KeyboardHandler {
-            fn on_pre_key_event(&self, _browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os_event: Option<&mut sys::MSG>, _is_shortcut: Option<&mut ::std::os::raw::c_int>) -> ::std::os::raw::c_int {
-                let Some(e) = event.filter(|e| e.type_ == sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN.into()) else { return 0 };
-                let Some((mods, key)) = aero_shortcut(e) else { return 0 };
-                self.shared.events.lock().unwrap().push(WebEvent::Key(mods, key));
-                self.ctx.request_repaint();
-                1 // handled: Chromium doesn't see it
-            }
-        }
-    }
-
-    wrap_display_handler! {
-        struct AeroDisplay {
-            tab: TabId,
-            shared: Arc<Shared>,
-            ctx: eframe::egui::Context,
-        }
-
-        impl DisplayHandler {
-            fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-                let title = title.map(CefString::to_string).unwrap_or_default();
-                self.shared.events.lock().unwrap().push(WebEvent::Title(self.tab, title));
-                self.ctx.request_repaint();
-            }
-
-            fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    let url = url.map(CefString::to_string).unwrap_or_default();
-                    self.shared.events.lock().unwrap().push(WebEvent::Address(self.tab, url));
-                    self.ctx.request_repaint();
+        let s = shared.clone();
+        let h = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                match kind {
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => s.note(Note::RendererGone(tab)),
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => s.note(Note::BrowserGone),
+                    _ => {} // helper processes restart by themselves
                 }
             }
-        }
-    }
+            Ok(())
+        }));
+        webview.add_ProcessFailed(&h, &mut token)?;
 
-    wrap_life_span_handler! {
-        struct AeroLifeSpan {
-            tab: TabId,
-            shared: Arc<Shared>,
-            ctx: eframe::egui::Context,
+        // Ad blocker, first half: stop requests to ad and tracker servers before they're made.
+        let s = shared.clone();
+        let env = env.clone();
+        let h = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut p = PWSTR::null();
+            args.Request()?.Uri(&mut p)?;
+            let url = take_pwstr(p);
+            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+            args.ResourceContext(&mut context)?;
+            let Some(page) = s.page.try_borrow().ok().and_then(|p| p.get(&tab).cloned()) else { return Ok(()) };
+            let kind = match context {
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT if url == page => return Ok(()), // the page itself
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
+                _ => "other",
+            };
+            let block = s.blocker.try_borrow().is_ok_and(|b| b.should_block(&url, &page, kind));
+            if block {
+                let response = env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
+                args.SetResponse(&response)?;
+                let count = {
+                    let mut counts = s.blocked.borrow_mut();
+                    let n = counts.entry(tab).or_default();
+                    *n += 1;
+                    *n
+                };
+                s.note(Note::App(WebEvent::Blocked(tab, count)));
+            }
+            Ok(())
+        }));
+        webview.add_WebResourceRequested(&h, &mut token)?;
+        // Requests from frames and workers too, where the engine supports it.
+        match webview.cast::<ICoreWebView2_22>() {
+            Ok(w22) => w22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?,
+            Err(_) => webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
 
-        impl LifeSpanHandler {
-            fn on_after_created(&self, browser: Option<&mut Browser>) {
-                if let Some(b) = browser {
-                    self.shared.created.lock().unwrap().push((self.tab, SendBrowser(b.clone())));
-                    self.ctx.request_repaint();
+        // A bad certificate on the page itself: stop, and show Aero's warning instead.
+        if let Ok(w14) = webview.cast::<ICoreWebView2_14>() {
+            let s = shared.clone();
+            let h = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut p = PWSTR::null();
+                args.RequestUri(&mut p)?;
+                let url = take_pwstr(p);
+                if s.cert_ok.borrow().contains(&display_parts(&url).0) {
+                    args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
+                } else if s.page.borrow().get(&tab) == Some(&url) {
+                    args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                    s.cert_stopped.borrow_mut().insert(tab);
                 }
+                Ok(())
+            }));
+            w14.add_ServerCertificateErrorDetected(&h, &mut token)?;
+        }
+
+        // Aero's shortcuts keep working while the page has the keyboard.
+        let s = shared.clone();
+        let h = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            args.KeyEventKind(&mut kind)?;
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                return Ok(());
             }
+            let mut vk = 0u32;
+            args.VirtualKey(&mut vk)?;
+            let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+            if let Some((mods, key)) = super::shortcut(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
+                args.SetHandled(true)?;
+                s.note(Note::App(WebEvent::Key(mods, key)));
+            }
+            Ok(())
+        }));
+        controller.add_AcceleratorKeyPressed(&h, &mut token)?;
+        Ok(())
+    }
+
+    /// Hidden tabs ask the engine to keep their memory small.
+    unsafe fn memory_target(webview: &ICoreWebView2, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
+        if let Ok(w19) = webview.cast::<ICoreWebView2_19>() {
+            let _ = w19.SetMemoryUsageTargetLevel(level);
         }
     }
 
-    wrap_load_handler! {
-        struct AeroLoad {
-            tab: TabId,
-            shared: Arc<Shared>,
-            ctx: eframe::egui::Context,
-        }
+    unsafe fn playing_audio(webview: &ICoreWebView2) -> bool {
+        let mut playing = BOOL(0);
+        webview.cast::<ICoreWebView2_8>().is_ok_and(|w8| w8.IsDocumentPlayingAudio(&mut playing).is_ok()) && playing.as_bool()
+    }
 
-        impl LoadHandler {
-            fn on_loading_state_change(&self, _browser: Option<&mut Browser>, _is_loading: i32, can_go_back: i32, _can_go_forward: i32) {
-                self.shared.events.lock().unwrap().push(WebEvent::CanGoBack(self.tab, can_go_back != 0));
-                self.ctx.request_repaint();
+    /// Whether Windows thinks it's connected to the internet (to tell "you're offline" apart
+    /// from "this site isn't answering"). Unknown counts as online.
+    fn online() -> bool {
+        unsafe {
+            CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL)
+                .and_then(|m| m.IsConnectedToInternet())
+                .map_or(true, |b| b.as_bool())
+        }
+    }
+
+    fn secret() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut a = std::collections::hash_map::RandomState::new().build_hasher();
+        a.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        let b = std::collections::hash_map::RandomState::new().build_hasher();
+        format!("{:016x}{:016x}", a.finish(), b.finish())
+    }
+
+    /// A JavaScript string literal.
+    fn js_string(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '<' => out.push_str("\\u003c"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                c => out.push(c),
             }
         }
+        out.push('"');
+        out
     }
 }
 
 /// Not Windows: pages aren't supported yet, so nothing opens.
 #[cfg(not(windows))]
 mod imp_stub {
-    use super::{PxRect, WebEvent};
+    use super::{PopupId, PxRect, WebEvent};
     use aero_core::tabs::TabId;
-
-    pub fn init() -> Option<i32> {
-        None
-    }
-    pub fn shutdown() {}
 
     pub struct Web;
     impl Web {
         pub fn new(_ctx: &eframe::egui::Context) -> Self {
             Web
         }
-        pub fn navigate(&mut self, _parent: isize, _tab: TabId, _url: &str, _rect: PxRect) {}
+        pub fn warm_up(&mut self) {}
+        pub fn navigate(&mut self, _parent: isize, _tab: TabId, _url: &str) {}
+        pub fn adopt(&mut self, _popup: PopupId, _tab: TabId) {}
         pub fn close(&mut self, _tab: TabId) {}
-        pub fn layout(&mut self, _active: Option<TabId>, _rect: PxRect, _visible: bool) {}
+        pub fn layout(&mut self, _parent: isize, _active: Option<(TabId, &str)>, _rect: PxRect, _visible: bool) {}
         pub fn events(&mut self) -> Vec<WebEvent> {
             Vec::new()
         }
         pub fn back(&mut self, _tab: TabId) {}
+        pub fn forward(&mut self, _tab: TabId) {}
+        pub fn reload(&mut self, _tab: TabId) {}
+        pub fn blocking_off(&self, _url: &str) -> bool {
+            false
+        }
+        pub fn toggle_blocking(&mut self, _tab: TabId, _url: &str) {}
     }
 }
 #[cfg(not(windows))]
 pub use imp_stub::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_shortcuts_map_to_aero_keys() {
+        assert_eq!(shortcut(0x54, true, false, false).map(|s| s.1), Some(egui::Key::T));
+        assert_eq!(shortcut(0x33, true, false, false).map(|s| s.1), Some(egui::Key::Num3));
+        assert_eq!(shortcut(0x27, false, false, true).map(|s| s.1), Some(egui::Key::ArrowRight));
+        assert_eq!(shortcut(0x74, false, false, false).map(|s| s.1), Some(egui::Key::F5));
+        assert!(shortcut(0x41, true, false, false).is_none()); // Ctrl+A stays with the page
+        assert!(shortcut(0x54, false, false, false).is_none()); // typing "t"
+    }
+}

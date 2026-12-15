@@ -8,6 +8,8 @@ version = "0.1.0"
 license = "MIT"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+opt-level = "s"
+panic = "abort"
 codegen-units = 1
 strip = true

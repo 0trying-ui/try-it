@@ -11,12 +11,13 @@ Read this first. It sums up the earlier chat that built this project, so you can
 - Before anything outward-facing (pushing, creating repos), check they're OK with it.
 
 ## What Aero is
-A fast, minimal web browser written in Rust, **Windows first** (developed and tested on Linux too).
+A fast, minimal web browser written in Rust, **Windows first** (developed and tested on Linux too). Its main aim (the person's words): small on disk and low on memory, lower than Chrome/Firefox, and fast.
 Name history: Ferrum → Plume → **Aero** (the person picked "Aero", meaning light and airy).
 Repo: `github.com/0trying-ui/try-it` (private, branch `main`).
 
 ## Design decisions (all chosen by the person)
 - **Main reference: "Search"** (github.com/driceroland/Search, a small WebKit browser for macOS by Office Commun). The person called it "the best reference for us". Its idea: nothing in the way — one field, a row of tabs, the page; no toolbar, no start page, no account. Quiet greys, letter tiles, back/forward by keyboard rather than buttons. Helium (Chromium-based, ungoogled, uBlock built in) was also looked at.
+- **Engine: WebView2** (Edge's engine, built into Windows), chosen over bundling Chromium (CEF, ~300 MB) to keep Aero small. Ad blocker: ads + trackers + cookie banners. Installer: simple per-user setup, no admin.
 - **No background, no window frame.** The window is fully see-through; only one floating block is visible.
 - **Window buttons inside the search bar, at its right end:** plain Windows-style minimize (−) and close (×) marks, light grey, dimmer when the window is not focused. No circles, no hover highlight, **no maximize button** (they replaced the macOS circles and the `Ctrl L` hint).
 - Double-click-to-maximize on the search bar only works once a web page is open (`page_open` in `chrome.rs`).
@@ -30,21 +31,25 @@ Repo: `github.com/0trying-ui/try-it` (private, branch `main`).
 ## Code layout
 | Path | What |
 |---|---|
-| `crates/aero-core` | Logic with no UI: `tabs.rs` (tab strip model), `address.rs` (typed text → URL or Google search; host/path split for the address pill). 13 unit tests |
-| `crates/aero-app/src/main.rs` | App start, window options (transparent, no decorations), applies actions |
-| `crates/aero-app/src/chrome.rs` | Draws and handles the block: window buttons, search bar, tab strip, shortcuts |
-| `crates/aero-app/src/theme.rs` | Colours, sizes, fonts |
-| `crates/aero-app/src/platform.rs` | Windows: floating block = Windows 11 shadow/border/rounding off; page window = rounding and shadow on |
-| `crates/aero-app/src/web.rs` | Chromium (CEF): one child window per tab with a page, placed under the 48px row; titles/addresses flow back as events. CEF runs its own thread (`multi_threaded_message_loop`). Stub on non-Windows (no pages) |
-| `design/` | Mockup images and the Node + Playwright scripts that render them |
-| `.github/workflows/build.yml` | CI: Linux tests and a Windows build that uploads `Aero.exe` as the artifact **Aero-windows-x64** |
+| `crates/aero-core` | Logic with no UI: `tabs.rs` (tab strip model), `address.rs` (typed text → URL or Google search; host/path split for the address pill), `session.rs` (open tabs saved as text). 14 unit tests |
+| `crates/aero-app/src/main.rs` | App start, window options, applies actions, grow/shrink between block and page window, per-tab page state (colour, loading, blocked count), saving tabs, crash log |
+| `crates/aero-app/src/chrome.rs` | Draws and handles the block and the one-row page layout: window buttons, search bar, tabs (with slide/grow animations), address pill, "N blocked" label, loading line, shortcuts |
+| `crates/aero-app/src/theme.rs` | Colours, sizes, fonts, `Palette::on(row colour)` (tested for 4.5:1 text contrast) |
+| `crates/aero-app/src/platform.rs` | Windows: window styling (floating block vs page window), moving/resizing in one step, message boxes |
+| `crates/aero-app/src/web.rs` | Pages through **WebView2** (`webview2-com`): one WebView2 per tab inside Aero's window, under the 40px row. Callbacks only queue notes; `Web::events()` acts on them each frame. Also: the script injected into pages (top-edge colour, cosmetic ad hiding, bridge for Aero's error pages), shortcuts from inside pages, popups → tabs, sleeping tabs. Stub on non-Windows |
+| `crates/aero-app/src/blocker.rs` | Ad/tracker/cookie-banner blocker (Brave's `adblock` crate). Lists downloaded with Windows' own curl into `%LOCALAPPDATA%\Aero\Filters`, refreshed every 4 days; per-site off switch |
+| `crates/aero-app/src/pages.rs` | Aero's own error pages: offline, site not answering, page crashed, unsafe certificate |
+| `crates/aero-app/src/install.rs` | Built-in installer/uninstaller (Windows) |
+| `crates/aero-app/assets/` | Inter fonts, app icon (`aero.ico` for the exe via `build.rs` + `embed-resource`; `aero-64.rgba` for the window). Icon made by `design/components/app-icon.js` |
+| `design/` | Mockup images and the Node + Playwright scripts that render them (they use the installed Chrome: `channel: 'chrome'`). `aero-vs-chrome.png` = measured memory/disk comparison |
+| `.github/workflows/build.yml` | CI: Linux tests, and a Windows build that uploads `Aero.exe` and `AeroSetup.exe` as the artifact **Aero-windows-x64** |
 
 UI is drawn natively with **egui/eframe 0.38** (glow renderer), not HTML. In egui 0.38 use `Id::unique(...)` (`Id::new` is deprecated) and the `App::ui(&mut self, ui, frame)` method.
 
 ## Build and run
 ```
-cargo run -p aero-app            # one "New Tab"
-cargo run -p aero-app -- --demo  # four sample tabs, as in the mockup
+cargo run -p aero-app            # one "New Tab" (plus last time's tabs)
+cargo run -p aero-app -- --demo  # four sample tabs, as in the mockup; tabs aren't saved
 cargo test --workspace
 ```
 **On Windows** you need Rust and the MSVC build tools (one-time, about 5–10 GB):
@@ -52,39 +57,42 @@ cargo test --workspace
 winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
-Then open a new terminal and run `cargo run -p aero-app`.
+Then open a new terminal and run `cargo run -p aero-app`. Nothing else to download: WebView2 comes with Windows 11 (Windows 10 may need the "WebView2 Runtime"; Aero says so if it's missing). The WebView2 loader is linked into the exe.
 
-**Chromium (CEF 158.0.7):** the first Windows build downloads it (~500 MB unpacked) into `third_party/cef/` (set in `.cargo/config.toml`, git-ignored) and copies `libcef.dll` etc. next to the exe. Building it needs **CMake and Ninja on PATH**; on the person's PC they come with VS Build Tools:
-```
-$cm = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake"
-$env:PATH = "$cm\CMake\bin;$cm\Ninja;$env:PATH"
-```
-The CEF sandbox is off (`default-features = false`): on Windows it needs a separate bootstrap.exe. Browser profile (cookies, logins) is kept in `%LOCALAPPDATA%\Aero\User Data`.
+Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped → about 8 MB.
+
+**Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds a Start menu shortcut and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
+
+**Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
 Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window manager.
 
 ## What works now
-- Search bar: type and press Enter (Ctrl+L focuses it). Addresses open directly, anything else searches Google. The window then grows smoothly (0.28 s, ease-out) from the block to 80% of the screen, and switches to the one-row layout with the real page under it. Address pill shows the page's address; click it to type a new one. Tabs take the page's title. Maximize □ appears with a page open. Closing every page tab shrinks back to the block.
-- Adaptive row colour (the person's request, from the Firefox add-on "Adaptive Tab Bar Color"): with a page open the top row takes the colour of the page's top edge, read from the screen 4× a second (`platform::page_top_color`, only while Aero is in front) and eased in over 0.25 s. Light rows get dark text. All row colours come from `theme::Palette::on(colour)`; the block stays dark.
-- Aero's shortcuts (Ctrl+T/W/L/Tab/1-9, Alt+←) work while a page has the keyboard: CEF's keyboard handler passes them to Aero. Pages use CEF's plain "Alloy" style; Chrome style opened its own windows on Ctrl+T and brought them back on the next start.
-- Back: a quiet grey ‹ left of the address pill; dim when the page can't go back, brighter when it can (CEF `on_loading_state_change`). Alt+← does the same.
-- White "Log in" button (where the magnifier was): opens Google sign-in in a new tab. No Aero account or profile picture yet.
-- The dark-rectangle issue on Windows is fixed (seen on the person's PC).
-- See-through frameless window; drag it by the search bar or empty tab-strip space.
-- Window buttons: minimize and close, plus maximize with a page open.
-- Tabs: click to switch; ×, middle-click or Ctrl+W to close; +, Ctrl+T or double-click empty strip for a new tab; closing the last tab closes the window. Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1…9.
-- Many tabs: tabs stop shrinking at 110px (`MIN_TAB_W`) and the strip scrolls sideways with the mouse wheel or touchpad; the active tab always scrolls into view; + stays at the right end. Each edge fades out (36px) when tabs are hidden past it.
+- Search bar: type and press Enter (Ctrl+L focuses it). Addresses open directly, anything else searches Google. The engine starts only once you begin typing (no engine running while idle). The window grows smoothly (0.28 s, ease-out, one `SetWindowPos` per frame) from the block to 80% of the screen (or back to where the page window last was, maximized if it was), and switches to the one-row layout.
+- **New tab shrinks to the block** (the person's choice): + or Ctrl+T with pages open shrinks the window back to the floating search block; Enter grows it again. Switching to a tab with a page grows it.
+- Pages are hidden until they have something to show (350 ms after content starts arriving, or once parsed), with the row colour behind, so no white flash. A thin orange loading line runs along the bottom of the row while a page loads, then fills and fades.
+- Adaptive row colour (from the Firefox add-on "Adaptive Tab Bar Color"): the injected page script reads the colour at the page's top edge (needs 5 of 7 sample points to agree) and posts it; the row eases to it over 0.25 s, per tab. Light rows get dark text.
+- Tabs animate: slide to new places, a new tab grows in, the active highlight slides (`TAB_SECS` 0.16 s).
+- Ad blocker: EasyList + EasyPrivacy + Fanboy cookie list. Network requests blocked (403), plus cosmetic hiding of leftover ad boxes and cookie banners. "N blocked" label in the row; click it to turn blocking off for that site ("Blocking off"), saved in `Filters\off-sites.txt`.
+- Error pages: offline, site not answering, page crashed (other tabs fine), unsafe certificate (Go back / quiet "Continue anyway"). Buttons carry a per-run secret so web pages can't press them. If the engine's main process dies, pages are remade when shown. Crash of Aero itself → message box + `crash.log`; tabs are saved every 3 s so they come back.
+- Shortcuts, also while a page has the keyboard (WebView2 `AcceleratorKeyPressed`): Ctrl+T/W/L/Tab/Shift+Tab/1–9, Alt+← back, Alt+→ forward, F5 / Ctrl+R reload. No forward/reload buttons on purpose (like Search).
+- Back: a quiet grey ‹ left of the address pill; dim when the page can't go back.
+- Links that open a new window (`target=_blank`, sign-in popups) open as Aero tabs; popups not started by a click are blocked (WebView2 has Edge's popup blocker off).
+- Sleeping tabs: hidden tabs ask for low memory; after 5 min hidden they're paused, after 30 min let go (reload when opened). Not while playing sound.
+- Remember tabs: open tabs come back on the next start (in the strip, not loaded until opened), with Aero starting as the block.
+- White "Log in" button: opens Google sign-in in a new tab. Password saving and autofill are on.
+- See-through frameless window; drag by the search bar or empty tab-strip space. Window buttons: − and ×, plus □ with a page open. Many tabs scroll sideways with edge fades.
+- Measured on the person's PC (15 Dec 2026, private memory incl. helpers): Wikipedia 204 MB vs Chrome 227; Wikipedia+GitHub 252 vs 304; CNN 591 vs 1156 (36 blocked); disk 8 MB vs 527 MB. Aero's own process is ~63 MB with no page (mostly the graphics driver for the bar; the ad lists cost almost nothing).
 
 ## Known gaps
 - Grow target assumes the window is on the main monitor at (0,0).
-- Links that open a new window (`target=_blank`) open as a separate plain Chromium window, not an Aero tab.
-- No forward/reload buttons yet (on purpose for now: Search, the reference, has none on screen either); no page loading indicator; tab icons are letter tiles, not favicons.
+- Tab icons are letter tiles, not favicons.
 - Pages only on Windows.
+- The Claude Security scan couldn't run here (needs the Workflow tool); a manual check fixed popup spam and pinned the list download to Windows' curl over HTTPS only.
 
 ## Not done yet (agreed plan, in order)
-1. History, bookmarks, downloads, find in page, zoom, print, devtools.
-2. Extensions: install from the Chrome Web Store, plus Firefox add-ons (AMO) through a best-effort compatibility layer (manifest translation and a `browser.*` → `chrome.*` shim).
-3. Ad/tracker blocking (Brave's `adblock` crate), private windows.
+1. History, bookmarks, downloads UI, find in page, zoom, print, devtools.
+2. Extensions. WebView2 can load unpacked Chrome extensions (`AreBrowserExtensionsEnabled` + `Profile7::AddBrowserExtension`), but has no Web Store install: Aero would download and unpack the .crx itself. Firefox add-ons through a best-effort compatibility layer.
+3. Private windows.
 4. Profiles and a password manager; **own sync server** (the person chose this over folder sync).
-5. Speed work and a Windows installer.
 
 Still to decide with the person: extension buttons and history on the start screen. (Decided: with a page open the address pill shows the page address, like Chrome.)

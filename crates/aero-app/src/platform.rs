@@ -48,7 +48,7 @@ pub fn hwnd(_frame: &eframe::Frame) -> isize {
 }
 
 /// Whether Aero is the window in front. egui alone says "not focused" while a page
-/// (Chromium's child window) has the keyboard, which would grey out the window buttons.
+/// (WebView2's child window) has the keyboard, which would grey out the window buttons.
 #[cfg(windows)]
 pub fn is_foreground(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == hwnd
@@ -62,43 +62,47 @@ pub fn take_keyboard(hwnd: isize) {
     }
 }
 
-/// The colour along the page's top edge, read from the screen: `(x, y, w)` is the page's top
-/// line in Aero's window, in physical pixels. None when the edge has no one main colour
-/// (a photo or a busy header), so the row keeps its last colour.
+/// Moves and resizes the window in one step (physical pixels), so growing and shrinking look smooth.
 #[cfg(windows)]
-pub fn page_top_color(hwnd: isize, x: i32, y: i32, w: i32) -> Option<[u8; 3]> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC};
-    const N: i32 = 17;
-    let usable = w - 40; // skip the page's scrollbar at the right
-    if hwnd == 0 || usable < 100 {
-        return None;
+pub fn set_window_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    if hwnd != 0 {
+        unsafe { SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
-    let mut pt = POINT { x, y: y + 1 };
-    let mut seen: Vec<(u32, i32)> = Vec::new();
-    unsafe {
-        ClientToScreen(hwnd as _, &mut pt);
-        let dc = GetDC(std::ptr::null_mut());
-        for i in 0..N {
-            let c = GetPixel(dc, pt.x + 4 + usable * i / (N - 1), pt.y);
-            if c == u32::MAX {
-                continue; // off screen
-            }
-            match seen.iter_mut().find(|(k, _)| *k == c) {
-                Some((_, n)) => *n += 1,
-                None => seen.push((c, 1)),
-            }
-        }
-        ReleaseDC(std::ptr::null_mut(), dc);
-    }
-    let (c, n) = seen.into_iter().max_by_key(|&(_, n)| n)?;
-    // COLORREF is 0x00BBGGRR.
-    (n * 10 >= N * 6).then(|| [c as u8, (c >> 8) as u8, (c >> 16) as u8])
 }
 
 #[cfg(not(windows))]
-pub fn page_top_color(_hwnd: isize, _x: i32, _y: i32, _w: i32) -> Option<[u8; 3]> {
-    None
+pub fn set_window_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+/// A plain Windows message box, for problems Aero can't show in its own window.
+#[cfg(windows)]
+pub fn message(title: &str, text: &str) {
+    message_box(title, text, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING);
+}
+
+/// A plain Windows message box with good news (the installer's).
+#[cfg(windows)]
+pub fn info(title: &str, text: &str) {
+    message_box(title, text, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION);
+}
+
+/// A Yes/No question; true for Yes.
+#[cfg(windows)]
+pub fn ask(title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
+    message_box(title, text, MB_YESNO | MB_ICONQUESTION) == IDYES
+}
+
+#[cfg(windows)]
+fn message_box(title: &str, text: &str, style: u32) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_SETFOREGROUND};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), style | MB_SETFOREGROUND) }
+}
+
+#[cfg(not(windows))]
+pub fn message(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
 }
 
 #[cfg(not(windows))]

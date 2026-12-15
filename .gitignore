@@ -1,5 +1,5 @@
 /target
 node_modules/
-/third_party/
+/dist/
 # Personal screenshots (may show account pictures)
 /design/components/ref/
