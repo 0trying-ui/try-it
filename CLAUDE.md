@@ -65,7 +65,7 @@ Then open a new terminal and run `cargo run -p aero-app`. Nothing else to downlo
 
 Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped → about 8 MB.
 
-**Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds a Start menu shortcut and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
+**Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds Start menu and desktop shortcuts and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
 
 **Data** lives in `%LOCALAPPDATA%\Aero`: `WebView\` (WebView2 profile: cookies, logins, history), `Filters\` (ad lists), `session.txt` (open tabs), `Icons\` (one small picture per site, for the tabs), `sites.txt` (visited sites: count and name), `logins.dat` (passwords copied from Firefox, locked with DPAPI), `account.img` (your Google picture), `banner.img` (your background picture), `settings.txt`, `crash.log`. `User Data\` is the old Chromium (CEF) profile, no longer used.
 Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window manager.

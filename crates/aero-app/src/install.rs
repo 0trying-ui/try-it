@@ -1,6 +1,6 @@
 //! A simple installer built into Aero itself. `Aero.exe --install`, or the same file named
 //! `AeroSetup….exe` and double-clicked, copies Aero to `%LOCALAPPDATA%\Programs\Aero`, adds it to
-//! the Start menu and to Windows' list of installed apps (where it can be uninstalled). No admin
+//! the Start menu, the desktop and to Windows' list of installed apps (where it can be uninstalled). No admin
 //! rights are needed. `--uninstall` undoes all of it.
 
 use crate::platform::{ask, info, message};
@@ -35,6 +35,24 @@ fn shortcut_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs\Aero.lnk"))
 }
 
+/// Asked from Windows, as OneDrive often moves the desktop.
+fn desktop_path() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        dir.map(|d| Path::new(&d).join("Aero.lnk"))
+    }
+}
+
+/// Makes Windows draw Aero's icon again, instead of one it remembers from an older Aero.
+fn refresh_icons() {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
 fn install(from: &Path) -> i32 {
     let (Some(dir), Some(lnk)) = (install_dir(), shortcut_path()) else {
         message("Aero couldn't be installed", "Windows didn't say where your user folders are.");
@@ -48,11 +66,14 @@ fn install(from: &Path) -> i32 {
             fs::copy(from, &to).map_err(|e| format!("Couldn't copy Aero into {} ({e}).\n\nIf Aero is open, close it and try again.", dir.display()))?;
         }
         shortcut(&to, &lnk).map_err(|e| format!("Couldn't add Aero to the Start menu: {}", e.message()))?;
+        // Aero works without it, so a desktop that can't be written to doesn't stop the install.
+        let _ = desktop_path().map(|d| shortcut(&to, &d));
+        refresh_icons();
         register(&to, &dir).map_err(|e| format!("Couldn't add Aero to Windows' list of apps (error {e})."))
     };
     match steps() {
         Ok(()) => {
-            info("Aero is installed", "You'll find Aero in the Start menu.\n\nTo remove it later: Settings > Apps > Installed apps > Aero.");
+            info("Aero is installed", "You'll find Aero on your desktop and in the Start menu.\n\nTo remove it later: Settings > Apps > Installed apps > Aero.");
             let _ = Command::new(&to).spawn();
             0
         }
@@ -71,7 +92,7 @@ fn uninstall() -> i32 {
         "Uninstall Aero",
         "Also delete your browsing data: open tabs, cookies, saved passwords and history?\n\nChoose No to keep them in case you install Aero again.",
     );
-    if let Some(lnk) = shortcut_path() {
+    for lnk in [shortcut_path(), desktop_path()].into_iter().flatten() {
         let _ = fs::remove_file(lnk);
     }
     unsafe {
@@ -93,7 +114,7 @@ fn uninstall() -> i32 {
     0
 }
 
-/// The Start menu shortcut.
+/// A shortcut to Aero, for the Start menu or the desktop.
 fn shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     use windows::core::{w, Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
