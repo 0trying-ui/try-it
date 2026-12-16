@@ -27,7 +27,9 @@
   const list = v => [v].flat();
 
   put(tabs, 'get', async id => mark(await real.get(id), await read()));
-  put(tabs, 'getCurrent', async () => mark(await real.getCurrent(), await read()));
+  // The engine calls Aero's panel a tab. Only the panel itself has this mark (see FIND_TAB in web.rs).
+  const panel = !!globalThis.sessionStorage?.getItem('aeroPanel');
+  put(tabs, 'getCurrent', async () => panel ? undefined : mark(await real.getCurrent(), await read()));
   put(tabs, 'query', async ({ groupId, ...q } = {}) => {
     const s = await read();
     return (await real.query(q)).map(t => mark(t, s)).filter(t => groupId === undefined || t.groupId === groupId);

@@ -53,7 +53,7 @@ struct Aero {
     extensions: Vec<Extension>,
     /// The extension that has a side panel, and its picture.
     side: Option<(extensions::Side, Option<egui::TextureHandle>)>,
-    /// The open side panels: for each tab with one, the panel's own id and when it opened.
+    /// The open side panels: for each tab with one, the panel's own id and when it began to slide in.
     sides: HashMap<TabId, (TabId, Instant)>,
     side_changed: bool,
     /// The extension being downloaded, its name, and where the result arrives.
@@ -265,7 +265,20 @@ impl Aero {
         }
         let mut web = Web::new(&cc.egui_ctx, settings.low_memory);
         web.set_blocking(settings.block_ads);
-        let extensions = std::fs::read_to_string(extensions_file()).map(|t| ext::from_text(&t));
+        let mut extensions = std::fs::read_to_string(extensions_file()).map(|t| ext::from_text(&t));
+        if let (Ok(list), false) = (&mut extensions, demo) {
+            let mut updated = false;
+            for e in list.iter_mut() {
+                if let Some(page) = extensions::take_update(&e.id) {
+                    e.page = page;
+                    updated = true;
+                }
+            }
+            if updated {
+                let _ = blocker::write_atomic(&extensions_file(), ext::to_text(list).as_bytes());
+            }
+            extensions::update_in_background(list.iter().filter(|e| e.on).map(|e| e.id.clone()).collect());
+        }
         if let Ok(list) = &extensions {
             web.set_extensions(list.iter().map(|e| (e.id.clone(), e.on)).collect());
         }
@@ -340,6 +353,9 @@ impl Aero {
                 self.open_window(TabStrip::new(), at, Vec2::new(theme::WINDOW_W, theme::WINDOW_H), None);
             }
             Action::TearTab(id) => self.tear(ctx, id),
+            Action::MoveTab(id, to) => {
+                self.win.tabs.move_tab(id, to);
+            }
             Action::DragLastTab => {
                 platform::carry(self.win.hwnd, self.win.hwnd);
                 self.win.by_tab = true;
@@ -1020,6 +1036,10 @@ impl Aero {
                 if self.win.tabs.len() == 1 {
                     self.win.tabs.open_new_tab();
                 }
+                // Back to the page that opened it, which is the tab before.
+                if self.win.tabs.active().is_some_and(|t| t.id == tab) && self.win.tabs.tabs()[0].id != tab {
+                    self.win.tabs.activate_prev();
+                }
                 self.close_tab(ctx, tab);
             }
             // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
@@ -1278,9 +1298,9 @@ impl Aero {
         }
     }
 
-    /// Saves the open tabs when they changed (checked every few seconds, and on exit).
-    fn save_session(&mut self, force: bool) {
-        if !self.remember || (!force && self.saved_at.elapsed() < Duration::from_secs(3)) {
+    /// Saves the open tabs when they changed (checked every [`SAVE_EVERY`], and on exit).
+    fn save_session(&mut self) {
+        if !self.remember {
             return;
         }
         self.saved_at = Instant::now();
@@ -1463,6 +1483,8 @@ const TIDY_AFTER: Duration = Duration::from_secs(5);
 
 const SIDE_SECS: f32 = 0.2;
 
+const SAVE_EVERY: Duration = Duration::from_secs(3);
+
 /// How wide the side panel and the edge beside it are, in physical pixels. The page keeps some room.
 fn side_size(ctx: &egui::Context, wanted: f32) -> (i32, i32) {
     let room = ctx.content_rect().width() - SIDE_EDGE - 300.0;
@@ -1530,7 +1552,13 @@ impl eframe::App for Aero {
         }
         self.inbox.clear(); // for tabs closed meanwhile
         self.change_windows(&ctx, frame);
-        self.save_session(false);
+        // Looks again after the wait, as Aero may not draw anything else while you read.
+        let wait = SAVE_EVERY.saturating_sub(self.saved_at.elapsed());
+        if wait.is_zero() {
+            self.save_session();
+        } else {
+            ctx.request_repaint_after(wait);
+        }
         if let Some(wait) = self.tidy_at.map(|t| t.saturating_duration_since(Instant::now())) {
             if wait.is_zero() {
                 self.tidy_at = None;
@@ -1543,7 +1571,7 @@ impl eframe::App for Aero {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.close_settings();
-        self.save_session(true);
+        self.save_session();
         let_go();
     }
 
@@ -1669,21 +1697,25 @@ impl Aero {
         let page_open = self.win.layout_page && self.win.grow.is_none();
         // The first window also looks after pages without a tab, which are finishing a download.
         let first = self.win.number == 0;
-        let mine = |id| self.win.owns(&self.sides, id) || (first && !self.others.iter().any(|w| w.owns(&self.sides, id)));
         if self.win.hwnd != 0 {
             let minimized = platform::is_minimized(self.win.hwnd); // see `logic`
             let mut page = page_rect_px(&ctx);
-            let side = active.and_then(|a| self.sides.get(&a.0)).map(|(side, since)| {
+            let side = active.and_then(|a| self.sides.get_mut(&a.0)).map(|(side, since)| {
+                let ready = self.web.ready(*side);
+                if !ready {
+                    *since = Instant::now(); // the slide waits until there is something to see
+                }
                 // The page makes room at once, so it's laid out only once; the panel slides in.
                 let (w, edge) = side_size(&ctx, self.settings.side_w);
                 let left = (1.0 - (since.elapsed().as_secs_f32() / SIDE_SECS).min(1.0)).powi(3);
-                if left > 0.0 {
+                if ready && left > 0.0 {
                     ctx.request_repaint();
                 }
                 let full = page.w;
                 page.w = full - w - edge;
                 (*side, PxRect { x: full - w + (w as f32 * left) as i32, w, ..page })
             });
+            let mine = |id| self.win.owns(&self.sides, id) || (first && !self.others.iter().any(|w| w.owns(&self.sides, id)));
             self.web.layout(self.win.hwnd, &mine, active, page, side, page_open && !minimized);
         }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));

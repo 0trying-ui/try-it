@@ -1,6 +1,5 @@
 //! Adds extensions from the Chrome Web Store. The engine can only load an unpacked folder, so Aero
 //! downloads the package, checks it's the one asked for, and unpacks it into `Extensions\<id>`.
-// shortcut: added extensions don't update by themselves, until Aero checks the store for newer ones.
 
 use crate::{blocker, platform, web};
 use aero_core::extensions::{id_of, open_crx};
@@ -8,6 +7,7 @@ use base64::Engine as _;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn folder(id: &str) -> PathBuf {
     web::data_dir().join("Extensions").join(id)
@@ -27,9 +27,30 @@ pub struct Side {
 /// Claude's extension names its panel only while running, so Aero knows it by id.
 const CLAUDE: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 
+const HELPER: &str = include_str!("../assets/claude-shim.js");
+
+/// Marks an extension that was updated since the engine loaded it.
+const UPDATED: &str = "aero-updated.txt";
+
+/// The helper the engine last loaded Claude's extension with.
+const LOADED: &str = "aero-loaded.txt";
+
+/// Whether the engine still runs Claude's extension as it was before Aero's helper went in or changed.
+/// It remembers the background script, and without this that wouldn't start: no signing in.
+pub fn outdated(id: &str) -> bool {
+    folder(id).join(UPDATED).exists() || id == CLAUDE && fs::read_to_string(folder(id).join(LOADED)).ok().as_deref() != Some(HELPER)
+}
+
+/// The engine has just loaded the extension from its folder.
+pub fn loaded(id: &str) {
+    let _ = fs::remove_file(folder(id).join(UPDATED));
+    if id == CLAUDE {
+        let _ = blocker::write_atomic(&folder(id).join(LOADED), HELPER.as_bytes());
+    }
+}
+
 /// Puts Aero's helper in front of the code of Claude's extension, where it isn't yet.
 fn help_claude(dir: &Path) -> Option<()> {
-    const HELPER: &str = include_str!("../assets/claude-shim.js");
     const WORKER: &str = "aero-worker.js";
     let file = dir.join("manifest.json");
     let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
@@ -74,6 +95,11 @@ pub struct Ready {
 
 /// Downloads and unpacks an extension. Takes a while, so not on the window's thread.
 pub fn fetch(id: &str) -> Result<Ready, &'static str> {
+    let _ = fs::remove_dir_all(waiting(&folder(id))); // an update left from before it was removed
+    fetch_to(id, &folder(id))
+}
+
+fn fetch_to(id: &str, to: &Path) -> Result<Ready, &'static str> {
     const DOWNLOAD: &str = "It couldn't be downloaded. Check your internet connection and try again.";
     let crx = folder(id).with_extension("crx");
     fs::create_dir_all(folder("")).map_err(|_| DOWNLOAD)?;
@@ -84,7 +110,72 @@ pub fn fetch(id: &str) -> Result<Ready, &'static str> {
     }
     let bytes = fs::read(&crx);
     let _ = fs::remove_file(&crx);
-    unpack(id, &bytes.map_err(|_| DOWNLOAD)?, &folder(id))
+    let ready = unpack(id, &bytes.map_err(|_| DOWNLOAD)?, to)?;
+    if id == CLAUDE {
+        help_claude(to); // before the engine loads it
+    }
+    Ok(ready)
+}
+
+/// Where an update waits for the next start: the engine is using the extension's own folder.
+fn waiting(dir: &Path) -> PathBuf {
+    dir.with_extension("next")
+}
+
+fn manifest(dir: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).ok()?).ok()
+}
+
+/// Looks in the store for newer versions once a day, and downloads them for the next start.
+pub fn update_in_background(ids: Vec<String>) {
+    std::thread::spawn(move || {
+        let checked = folder("").join("checked.txt");
+        let age = fs::metadata(&checked).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if ids.is_empty() || age.is_some_and(|a| a < Duration::from_secs(24 * 3600)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(20)); // the first page goes first
+        for id in ids {
+            let dir = folder(&id);
+            let Some(now) = manifest(&dir).filter(|_| !waiting(&dir).exists()) else { continue };
+            let version = now["version"].as_str().unwrap_or_default();
+            let url = format!("https://clients2.google.com/service/update2/crx?response=updatecheck&prodversion=140.0.0.0&acceptformat=crx3&x=id%3D{id}%26v%3D{version}%26uc");
+            if !blocker::download(&url, &checked, 100) {
+                return; // offline: again at the next start
+            }
+            if !fs::read_to_string(&checked).is_ok_and(|answer| newer(&answer)) {
+                continue;
+            }
+            // shortcut: an update that newly wants to see every site isn't taken, until Aero can ask about it.
+            if fetch_to(&id, &waiting(&dir)).is_ok_and(|ready| ready.every_site && !every_site(&now)) {
+                let _ = fs::remove_dir_all(waiting(&dir));
+            }
+        }
+    });
+}
+
+/// Whether the store's answer offers a newer version.
+fn newer(answer: &str) -> bool {
+    answer.split_once("<updatecheck").and_then(|(_, rest)| rest.split_once('>')).is_some_and(|(tag, _)| tag.contains(r#" status="ok""#))
+}
+
+/// Puts a waiting update in its place. Only before the engine starts. Returns the extension's own page.
+pub fn take_update(id: &str) -> Option<String> {
+    take(&folder(id))
+}
+
+fn take(dir: &Path) -> Option<String> {
+    let (next, old) = (waiting(dir), dir.with_extension("old"));
+    let page = own_page(&manifest(&next)?);
+    fs::write(next.join(UPDATED), "").ok()?;
+    let _ = fs::remove_dir_all(&old);
+    fs::rename(dir, &old).ok()?;
+    if fs::rename(&next, dir).is_err() {
+        let _ = fs::rename(&old, dir);
+        return None;
+    }
+    let _ = fs::remove_dir_all(&old);
+    Some(page)
 }
 
 fn unpack(id: &str, crx: &[u8], to: &Path) -> Result<Ready, &'static str> {
@@ -155,6 +246,24 @@ mod tests {
         let other = dir.join("other");
         assert!(unpack(&"a".repeat(32), &crx, &other).is_err() && !other.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_takes_the_old_ones_place() {
+        let dir = std::env::temp_dir().join(format!("aero-update-test-{}", std::process::id()));
+        let ext = dir.join("abc");
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(ext.join("manifest.json"), r#"{"version":"1"}"#).unwrap();
+        assert!(take(&ext).is_none() && ext.is_dir(), "nothing waiting");
+        fs::create_dir_all(waiting(&ext)).unwrap();
+        fs::write(waiting(&ext).join("manifest.json"), r#"{"version":"2","options_page":"o.html"}"#).unwrap();
+        assert_eq!(take(&ext).as_deref(), Some("o.html"));
+        assert!(manifest(&ext).unwrap()["version"] == "2" && ext.join(UPDATED).exists());
+        assert!(fs::read_dir(&dir).unwrap().count() == 1, "nothing left behind");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(newer(r#"<app status="ok"><updatecheck codebase="https://x" size="9" status="ok" version="2"/></app>"#));
+        assert!(!newer(r#"<app status="ok"><updatecheck status="noupdate"/></app>"#) && !newer("<html>"));
     }
 
     #[test]

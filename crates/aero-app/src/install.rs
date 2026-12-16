@@ -92,6 +92,14 @@ fn uninstall() -> i32 {
         "Uninstall Aero",
         "Also delete your browsing data: open tabs, cookies, saved passwords and history?\n\nChoose No to keep them in case you install Aero again.",
     );
+    // Windows can't delete a program that's running. Holding the lock also keeps Aero from starting meanwhile.
+    let _only = loop {
+        match crate::platform::OnlyAero::claim(&crate::web::data_dir()) {
+            Some(only) => break only,
+            None if ask("Close Aero first", "Aero is still open. Close it, then press Yes to go on.\n\nNo stops here, and nothing is removed.") => {}
+            None => return 0,
+        }
+    };
     for lnk in [shortcut_path(), desktop_path()].into_iter().flatten() {
         let _ = fs::remove_file(lnk);
     }
@@ -99,10 +107,12 @@ fn uninstall() -> i32 {
         use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr());
     }
-    if wipe {
-        let _ = fs::remove_dir_all(crate::web::data_dir());
+    let data = crate::web::data_dir();
+    if wipe && !remove_folder(&data) {
+        message("Aero was removed, but some data is left", &format!("Some of your browsing data couldn't be deleted. You can delete this folder yourself:\n\n{}", data.display()));
+    } else {
+        info("Aero was removed", "Thanks for trying Aero.");
     }
-    info("Aero was removed", "Thanks for trying Aero.");
     // Aero can't delete its own running file: a hidden helper removes the folder once it has closed.
     if let Some(dir) = install_dir().filter(|d| d.join("Aero.exe").is_file()) {
         let cmd = std::env::var_os("SystemRoot").map_or(PathBuf::from("cmd.exe"), |r| Path::new(&r).join(r"System32\cmd.exe"));
@@ -112,6 +122,31 @@ fn uninstall() -> i32 {
             .spawn();
     }
     0
+}
+
+/// Whether the folder is gone. The engine's programs hold on to it for a few seconds after Aero closes.
+fn remove_folder(dir: &Path) -> bool {
+    for _ in 0..20 {
+        let _ = fs::remove_dir_all(dir);
+        if !dir.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+#[test]
+fn a_folder_in_use_is_removed_once_let_go_of() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("aero-remove-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let held = fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(dir.join("held")).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(held);
+    });
+    assert!(remove_folder(&dir) && !dir.exists());
 }
 
 /// A shortcut to Aero, for the Start menu or the desktop.

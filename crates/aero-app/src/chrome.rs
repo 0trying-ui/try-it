@@ -43,6 +43,8 @@ pub enum Action {
     ActivateTab(TabId),
     /// The tab was dragged out of the row: it gets a window of its own.
     TearTab(TabId),
+    /// The tab was dragged along the row, to this place.
+    MoveTab(TabId, usize),
     /// The only tab is being dragged, and the window with it.
     DragLastTab,
     NewWindow,
@@ -1306,6 +1308,11 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     // Tabs slide to their places, and a new tab grows in from nothing.
     let seen_id = uid("tabs-seen");
     let mut seen: Vec<TabId> = ui.data(|d| d.get_temp(seen_id)).unwrap_or_default();
+    // A tab being dragged stays under the mouse, and how far along it was grabbed.
+    let grab_id = uid("tab-grab");
+    let mouse = ui.input(|i| i.pointer.latest_pos());
+    let dragged = ui.data(|d| d.get_temp::<(TabId, f32)>(grab_id)).filter(|g| tabs.len() > 1 && ctx.is_being_dragged(uid(("tab", g.0))));
+    let dragged = dragged.zip(mouse).map(|((id, grab), at)| (id, (at.x - grab - view.left() + scroll).clamp(0.0, content_w - tab_w)));
     let slots: Vec<(f32, f32)> = tabs
         .tabs()
         .iter()
@@ -1316,7 +1323,8 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
                 ctx.animate_value_with_time(grow_id, 0.0, t::TAB_SECS); // start from nothing
             }
             let grow = ctx.animate_value_with_time(grow_id, 1.0, t::TAB_SECS);
-            let x = ctx.animate_value_with_time(uid(("tab-x", tab.id)), i as f32 * (tab_w + gap), t::TAB_SECS);
+            let (to, secs) = dragged.filter(|d| d.0 == tab.id).map_or((i as f32 * (tab_w + gap), t::TAB_SECS), |d| (d.1, 0.0));
+            let x = ctx.animate_value_with_time(uid(("tab-x", tab.id)), to, secs);
             (x, tab_w * grow)
         })
         .collect();
@@ -1324,10 +1332,13 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     ui.data_mut(|d| d.insert_temp(seen_id, seen));
     // The active tab's highlight slides from the old tab to the new one.
     let (ax, aw) = slots.get(tabs.active_index()).copied().unwrap_or_default();
-    let hx = ctx.animate_value_with_time(uid("tab-highlight"), ax, t::TAB_SECS);
+    let hx = ctx.animate_value_with_time(uid("tab-highlight"), ax, if dragged.is_some_and(|d| Some(d.0) == active_id) { 0.0 } else { t::TAB_SECS });
     p.rect_filled(Rect::from_min_size(Pos2::new(view.left() - scroll + hx, inner.top()), Vec2::new(aw, inner.height())), 9, pal.active);
 
-    for (tab, &(x, w)) in tabs.tabs().iter().zip(&slots) {
+    // The dragged one last, over the others.
+    let mut order: Vec<_> = tabs.tabs().iter().zip(&slots).collect();
+    order.sort_by_key(|(tab, _)| dragged.is_some_and(|d| d.0 == tab.id));
+    for (tab, &(x, w)) in order {
         let r = Rect::from_min_size(Pos2::new(view.left() - scroll + x, inner.top()), Vec2::new(w, inner.height()));
         let hit = r.intersect(view);
         if hit.width() <= 0.0 {
@@ -1339,7 +1350,10 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         // By place, not `resp.hovered()`: that ends over the × on top, which would hide it, and flicker.
         let hovered = ui.rect_contains_pointer(hit);
 
-        if hovered && !active {
+        if dragged.is_some_and(|d| d.0 == tab.id) {
+            p.rect_filled(r, 9, pal.row);
+            p.rect_filled(r, 9, if active { pal.active } else { pal.hover });
+        } else if hovered && !active && dragged.is_none() {
             p.rect_filled(r, 9, pal.hover);
         }
 
@@ -1402,6 +1416,15 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
                 }
             } else if out_of_row {
                 out.push(Action::TearTab(tab.id));
+            } else if resp.drag_started() {
+                if let Some(from) = ui.input(|i| i.pointer.press_origin()) {
+                    ui.data_mut(|d| d.insert_temp(grab_id, (tab.id, from.x - r.left())));
+                }
+            } else if let Some((id, x)) = dragged.filter(|d| d.0 == tab.id) {
+                let to = (x / (tab_w + gap)).round() as usize;
+                if tabs.tabs().get(to).is_some_and(|t| t.id != id) {
+                    out.push(Action::MoveTab(id, to));
+                }
             }
         }
         if x_clicked || resp.middle_clicked() {
@@ -1599,7 +1622,8 @@ mod tests {
             }
             let raw = egui::RawInput { screen_rect: Some(area), time: Some(i as f64), events, ..Default::default() };
             let mut out = Vec::new();
-            let drawn = ctx.run_ui(raw, |ui| show(ui, area, &st, &mut String::new(), &mut out));
+            let mut drawn = ctx.run_ui(raw, |ui| show(ui, area, &st, &mut String::new(), &mut out));
+            drawn.textures_delta.clear(); // These tests inspect shapes without a renderer.
             frames.push((format!("{:?}", drawn.shapes), out));
         }
         frames
@@ -1631,6 +1655,17 @@ mod tests {
         };
         assert!(tears(100.0) && tears(-30.0));
         assert!(!tears(45.0), "a little below the row isn't out of it");
+    }
+
+    #[test]
+    fn a_tab_dragged_along_the_row_changes_places() {
+        let moves = |by: f32| {
+            let path = [(0.0, false), (0.0, false), (0.0, true), (by / 2.0, true), (by, true), (by, true)].map(|(x, down)| (120.0 + x, 20.0, down));
+            mouse_path(&path).into_iter().flat_map(|f| f.1).filter_map(|a| if let Action::MoveTab(_, to) = a { Some(to) } else { None }).last()
+        };
+        assert_eq!(moves(150.0), Some(1));
+        assert_eq!(moves(40.0), None, "less than half a tab");
+        assert_eq!(moves(-40.0), None, "it's the first already");
     }
 
     #[test]

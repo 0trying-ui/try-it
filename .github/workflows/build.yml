@@ -31,6 +31,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked --workspace
+      # Uses the Edge and Node that come with the build machine.
+      - run: node crates/aero-app/tests/logins.mjs
       - run: cargo build --locked --release -p aero-app
       # The same file twice: Aero.exe runs as is; AeroSetup.exe (by its name) installs Aero.
       - name: Rename
