@@ -13,7 +13,7 @@ Read this first. It sums up the earlier chat that built this project, so you can
 ## What Aero is
 A fast, minimal web browser written in Rust, **Windows first** (developed and tested on Linux too). Its main aim (the person's words): small on disk and low on memory, lower than Chrome/Firefox, and fast.
 Name history: Ferrum → Plume → **Aero** (the person picked "Aero", meaning light and airy).
-Repo: `github.com/0trying-ui/try-it` (public since 18 Dec 2026, branch `main`; no licence file yet).
+Repo: `github.com/0trying-ui/try-it` (public since 18 Dec 2026, branch `main`, MIT licence).
 
 ## Design decisions (all chosen by the person)
 - **Main reference: "Search"** (github.com/driceroland/Search, a small WebKit browser for macOS by Office Commun). The person called it "the best reference for us". Its idea: nothing in the way — one field, a row of tabs, the page; no toolbar, no start page, no account. Quiet greys, letter tiles, back/forward by keyboard rather than buttons. Helium (Chromium-based, ungoogled, uBlock built in) was also looked at.
