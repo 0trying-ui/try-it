@@ -52,7 +52,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aero-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adblock",
  "aero-core",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "aero-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ahash"
