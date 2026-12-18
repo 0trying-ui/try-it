@@ -65,6 +65,8 @@ winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passi
 ```
 Then open a new terminal and run `cargo run -p aero-app`. Nothing else to download: WebView2 comes with Windows 11 (Windows 10 may need the "WebView2 Runtime"; Aero says so if it's missing). The WebView2 loader is linked into the exe.
 
+**Releases:** bump `version` in `Cargo.toml` (and `aero-core` in `crates/aero-app/Cargo.toml`), push, then push a tag `vX.Y.Z`: GitHub builds `AeroSetup.exe` + `AeroSetup.exe.sha256` and publishes the release (the tag must match the version). First release: v0.2.0, 18 Dec 2026. The installed Aero checks GitHub once a day (`update.rs`), downloads a newer release into `%LOCALAPPDATA%\Aero\Update`, checks the SHA-256, and installs it with `--install --quiet --after <pid>` when you close Aero. Not signed yet: Windows warns "unknown publisher". GitHub's build machine has no graphics (Aero needs OpenGL 2), so its check only proves the quiet install.
+
 Release profile: `lto = "fat"`, `opt-level = "s"`, `panic = "abort"`, stripped → about 8 MB.
 
 **Install:** `Aero.exe --install`, or rename/copy the exe to `AeroSetup.exe` and double-click it. It copies itself to `%LOCALAPPDATA%\Programs\Aero\Aero.exe`, adds Start menu and desktop shortcuts and an entry in Settings > Apps (Uninstall runs `Aero.exe --uninstall`, which asks whether to delete browsing data too). No admin rights. Installed on the person's PC on 15 Dec 2026. A local `dist/AeroSetup.exe` (git-ignored) is the file to share.
