@@ -15,7 +15,7 @@ use aero_core::address;
 use aero_core::extensions::{self as ext, Extension};
 use aero_core::logins::{self, Login};
 use aero_core::session;
-use aero_core::settings::{Settings, SEARCH, SIDE_W};
+use aero_core::settings::{Appearance, Settings, SEARCH, SIDE_W};
 use aero_core::sites::Sites;
 use aero_core::tabs::{CloseOutcome, TabId, TabStrip, NEW_TAB_TITLE};
 use chrome::{Action, Banner, ChromeState, ExtensionClick, PasswordClick, Pick, Ring, SaveAnswer, Setting, Store};
@@ -55,6 +55,10 @@ struct Aero {
     side: Option<(extensions::Side, Option<egui::TextureHandle>)>,
     /// The open side panels: for each tab with one, the panel's own id and when it began to slide in.
     sides: HashMap<TabId, (TabId, Instant)>,
+    /// The colour of the panel as it's shown, which the row above it takes on, and when Aero last looked.
+    motion: bool,
+    side_color: HashMap<TabId, [u8; 3]>,
+    side_seen: Instant,
     side_changed: bool,
     /// The extension being downloaded, its name, and where the result arrives.
     adding: Option<(String, String, mpsc::Receiver<Result<extensions::Ready, &'static str>>)>,
@@ -83,6 +87,11 @@ struct Win {
     window_styled: bool,
     /// Text typed in the search bar or address pill.
     input: String,
+    panel_exit: Option<(TabId, Instant)>,
+    video: Option<TabId>,
+    fullscreen: Option<platform::Fullscreen>,
+    // Fullscreen and maximized windows show the search block without resizing.
+    inset_tab: Option<TabId>,
     focus_input: bool,
     /// Finding in this tab's page: the selected match and how many. `input` holds the text.
     find: Option<(TabId, i32, i32)>,
@@ -131,6 +140,10 @@ impl Win {
             tabs,
             window_styled: false,
             input: String::new(),
+            panel_exit: None,
+            video: None,
+            fullscreen: None,
+            inset_tab: None,
             focus_input: !page,
             find: None,
             offer: None,
@@ -235,8 +248,11 @@ impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings = Settings::from_text(&std::fs::read_to_string(settings_file()).unwrap_or_default());
+        cc.egui_ctx.set_theme(theme_preference(settings.appearance));
         let saved = if demo { String::new() } else { std::fs::read_to_string(session_file()).unwrap_or_default() };
         let mut tabs = TabStrip::new();
+        let mut others = Vec::new();
+        let mut first_place = None;
         if demo {
             // Same tabs as the design mockup; used for screenshots.
             let first = tabs.active().unwrap().id;
@@ -248,13 +264,19 @@ impl Aero {
         } else if settings.restore {
             // Last time's tabs come back, with the new tab last and active, so Aero starts as the
             // small block. Their pages load when you open them.
-            let blank = tabs.active().unwrap().id;
-            for (url, title) in session::from_text(&saved) {
-                let title = if title.trim().is_empty() { address::display_parts(&url).0 } else { title };
-                tabs.open(&title, &url);
+            for (bounds, strip) in session::windows(&saved) {
+                let ppp = cc.egui_ctx.pixels_per_point();
+                let place = bounds.filter(|&r| platform::visible_rect(r)).map(|[l,t,r,b]| {
+                    Rect::from_min_max(Pos2::new(l as f32, t as f32) / ppp, Pos2::new(r as f32, b as f32) / ppp)
+                }).unwrap_or_else(|| Rect::from_min_size(Pos2::new(80.0, 80.0), Vec2::new(theme::WINDOW_W, theme::WINDOW_H)));
+                if first_place.is_none() {
+                    first_place = Some(place);
+                    tabs = strip;
+                } else {
+                    let small = Rect::from_min_size(place.min, Vec2::new(theme::WINDOW_W, theme::WINDOW_H));
+                    others.push(Win::new(others.len() as u64 + 1, strip, small));
+                }
             }
-            tabs.move_tab(blank, tabs.len());
-            tabs.activate(blank);
         }
         // Restored tabs show their site's icon from last time until they load.
         let mut pages: HashMap<TabId, PageInfo> = HashMap::new();
@@ -283,9 +305,9 @@ impl Aero {
             web.set_extensions(list.iter().map(|e| (e.id.clone(), e.on)).collect());
         }
         Self {
-            win: Win::new(0, tabs, Rect::NOTHING),
-            others: Vec::new(),
-            next_window: 1,
+            win: Win::new(0, tabs, first_place.unwrap_or(Rect::NOTHING)),
+            next_window: others.len() as u64 + 1,
+            others,
             front: 0,
             inbox: Vec::new(),
             moves: Vec::new(),
@@ -300,6 +322,9 @@ impl Aero {
             extensions: extensions.unwrap_or_default(),
             side: None,
             sides: HashMap::new(),
+            motion: platform::animations(),
+            side_color: HashMap::new(),
+            side_seen: Instant::now(),
             side_changed: true,
             adding: None,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
@@ -332,18 +357,33 @@ impl Aero {
                 }
             }
             Action::Close => self.win.closing = true,
-            Action::Side => {
-                let (Some(tab), Some((ext, _)), true) = (self.win.tabs.active(), &self.side, self.win.layout_page) else { return };
-                let page = tab.id;
-                match self.sides.remove(&page) {
-                    Some((side, _)) => {
+            Action::Side | Action::Chat => {
+                let Some(page) = active.filter(|_| self.win.layout_page) else { return };
+                let chat = action == Action::Chat || self.side.is_none() || self.web.chat(page);
+                if self.web.chat(page) != chat {
+                    if let Some((side, _)) = self.sides.remove(&page) {
                         self.web.close(side);
+                        self.side_color.remove(&page);
+                        self.win.panel_exit = None;
+                    }
+                }
+                match self.sides.get(&page).copied() {
+                    Some((side, _)) => {
+                        if self.win.panel_exit.take().is_some() { return; }
+                        if self.web.ready(side) && self.motion && self.settings.animations {
+                            self.win.panel_exit = Some((page, Instant::now()));
+                        } else {
+                            self.sides.remove(&page);
+                            self.side_color.remove(&page);
+                            self.web.close(side);
+                        }
                         self.web.focus(page);
                     }
                     None => {
                         let side = TabId::fresh();
                         self.sides.insert(page, (side, Instant::now()));
-                        self.web.open_side(self.win.hwnd, side, page, ext);
+                        if chat { self.web.open_chat(self.win.hwnd, side, page); }
+                        else if let Some((ext, _)) = &self.side { self.web.open_side(self.win.hwnd, side, page, ext); }
                     }
                 }
                 ctx.request_repaint();
@@ -381,13 +421,61 @@ impl Aero {
                 self.win.settings_used = false;
             }
             Action::Downloads => {
-                if let Some(bad) = self.downloads.iter().find(|d| d.done == Some(false)) {
-                    let name = bad.file.file_name().unwrap_or_default().to_string_lossy();
-                    platform::message("Download stopped", &format!("{name} didn't finish downloading. Go back to the page and try again."));
-                } else if let Some(d) = self.downloads.last() {
-                    platform::show_in_folder(&d.file);
+                let labels: Vec<_> = self.downloads.iter().rev().map(|d| {
+                    let name = d.file.file_name().unwrap_or_default().to_string_lossy().replace('&', "&&");
+                    match d.done {
+                        Some(true) => format!("{name}  ·  Show in folder"),
+                        Some(false) => format!("{name}  ·  Retry"),
+                        None => format!("{name}  ·  {} KB  ·  Cancel", d.got / 1024),
+                    }
+                }).collect();
+                if labels.is_empty() { return platform::message("Downloads", "No downloads this session."); }
+                let mut menu: Vec<_> = labels.iter().map(String::as_str).collect();
+                menu.push("Clear finished downloads");
+                let index = platform::menu(self.win.hwnd, &menu);
+                if index == menu.len() { self.downloads.retain(|d| d.done.is_none()); }
+                else if let Some(d) = self.downloads.iter().rev().nth(index.wrapping_sub(1)).cloned() {
+                    match d.done {
+                        Some(true) => platform::show_in_folder(&d.file),
+                        Some(false) if d.url.starts_with("https://") || d.url.starts_with("http://") => {
+                            let id = self.win.tabs.open_new_tab();
+                            self.open(id, &d.url);
+                        }
+                        Some(false) => platform::message("Download", "Return to the original page to retry this download."),
+                        None => self.web.cancel_download(d.id),
+                    }
                 }
-                self.downloads.retain(|d| d.done.is_none());
+            }
+            Action::Print => if let Some(id) = active { self.web.script(id, "window.print()"); },
+            Action::Bookmark | Action::Bookmarks | Action::History => {
+                let file = web::data_dir().join("bookmarks.json");
+                let mut saved: Vec<String> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                saved.retain(|u| u.starts_with("https://") || u.starts_with("http://"));
+                if action == Action::Bookmark {
+                    let Some(tab) = self.win.tabs.active().filter(|t| t.url.starts_with("https://") || t.url.starts_with("http://")) else { return };
+                    if saved.contains(&tab.url) { saved.retain(|u| u != &tab.url); }
+                    else { saved.push(tab.url.clone()); }
+                    if blocker::write_atomic(&file, &serde_json::to_vec(&saved).unwrap()).is_err() {
+                        platform::message("Bookmarks", "Could not save the bookmarks.");
+                    }
+                    return;
+                }
+                let history = action == Action::History;
+                if history {
+                    saved = self.sites.to_text().lines().filter_map(|line| line.split_once('\t').map(|p| p.1.to_owned())).collect();
+                }
+                if saved.is_empty() { return platform::message("Aero", if history { "No visited sites." } else { "Press Ctrl+D to bookmark the current page." }); }
+                let labels: Vec<_> = saved.iter().rev().map(|u| u.chars().take(100).collect::<String>().replace('&', "&&")).collect();
+                let mut items: Vec<_> = labels.iter().map(String::as_str).collect();
+                if history { items.push("Clear visited sites and suggestions"); }
+                let choice = platform::menu(self.win.hwnd, &items);
+                if history && choice == items.len() {
+                    if platform::ask("Clear history", "Clear visited sites and address suggestions?") && blocker::write_atomic(&sites_file(), b"").is_ok() {
+                        self.sites = Sites::default();
+                    }
+                } else if let Some(url) = saved.iter().rev().nth(choice.wrapping_sub(1)) {
+                    self.apply(ctx, Action::Go(url.clone()));
+                }
             }
             Action::StartDrag => {
                 // Ignored unless Aero's own window has the keyboard, which a page usually has.
@@ -432,7 +520,103 @@ impl Aero {
                 self.stop_finding();
                 active.into_iter().for_each(|t| self.web.focus(t));
             }
-            Action::FocusAddress => self.win.focus_input = true,
+            Action::FocusAddress => {
+                platform::take_keyboard(self.win.hwnd);
+                self.win.focus_input = true;
+                ctx.request_repaint();
+            }
+            Action::PageFocus => {
+                if let Some(id) = active { self.web.focus(id); }
+            }
+            Action::Fullscreen => {
+                if self.win.layout_page && self.win.grow.is_none() {
+                    if let Some(video) = self.win.video.take() {
+                        self.web.script(video, "if(document.fullscreenElement) document.exitFullscreen()");
+                    }
+                    if let Some(placement) = self.win.fullscreen.take() {
+                        placement.restore(self.win.hwnd);
+                    } else {
+                        platform::resize_edges(self.win.hwnd, None);
+                        self.win.fullscreen = platform::Fullscreen::enter(self.win.hwnd);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Action::TabMenu(id) => {
+                let Some(tab) = self.win.tabs.tabs().iter().find(|t| t.id == id).cloned() else { return };
+                let muted = self.web.muted(id);
+                match platform::menu(self.win.hwnd, &[
+                    if tab.pinned { "Unpin tab" } else { "Pin tab" },
+                    if muted { "Unmute tab" } else { "Mute tab" },
+                    "Duplicate tab", "Move to new window", "Reopen closed tab", "Close tab",
+                ]) {
+                    1 => self.win.tabs.toggle_pin(id),
+                    2 => self.web.mute(id, !muted),
+                    3 => {
+                        self.stop_finding();
+                        self.win.tabs.activate(id);
+                        self.win.tabs.open(&tab.title, &tab.url);
+                        self.win.input.clear();
+                    }
+                    4 if self.win.tabs.len() > 1 => {
+                        self.tear(ctx, id);
+                        if let Some(Move::Open(w)) = self.moves.last_mut() { w.torn_from = None; }
+                    }
+                    5 => self.apply(ctx, Action::ReopenTab),
+                    6 => self.close_tab(ctx, id),
+                    _ => {}
+                }
+                ctx.request_repaint();
+            }
+            Action::AddressMenu => {
+                let Some(id) = active else { return };
+                let muted = self.web.muted(id);
+                match platform::menu(self.win.hwnd, &["Copy full address", "Paste and go or search", "Select all",
+                    if muted { "Unmute tab" } else { "Mute tab" }, "Zoom in", "Zoom out", "Reset zoom",
+                    "Toggle bookmark   Ctrl+D", "Bookmarks   Ctrl+Shift+D", "Visited sites   Ctrl+H", "Print   Ctrl+P",
+                    "Downloads   Ctrl+J", "Toggle ChatGPT panel   Ctrl+Shift+E", "Narrower panel", "Wider panel",
+                    "Reload panel", "Fullscreen   F11", "Site permissions and data…"]) {
+                    1 => ctx.copy_text(self.win.tabs.active().unwrap().url.clone()),
+                    2 => if let Some(text) = platform::clipboard_text(self.win.hwnd) { self.apply(ctx, Action::Go(text)); },
+                    3 => self.apply(ctx, Action::FocusAddress),
+                    4 => self.web.mute(id, !muted),
+                    5 => self.web.zoom(id, 1.1),
+                    6 => self.web.zoom(id, 1.0 / 1.1),
+                    7 => self.web.zoom(id, 0.0),
+                    8 => self.apply(ctx, Action::Bookmark),
+                    9 => self.apply(ctx, Action::Bookmarks),
+                    10 => self.apply(ctx, Action::History),
+                    11 => self.apply(ctx, Action::Print),
+                    12 => self.apply(ctx, Action::Downloads),
+                    13 => self.apply(ctx, Action::Chat),
+                    n @ (14 | 15) => {
+                        self.settings.side_w = (self.settings.side_w + if n == 14 { -48.0 } else { 48.0 }).clamp(*SIDE_W.start(), *SIDE_W.end());
+                        self.save_settings();
+                    }
+                    16 => if let Some((side, _)) = self.sides.get(&id).copied() {
+                        if self.web.ready(side) { self.web.reload(side); }
+                        else {
+                            let action = if self.web.chat(id) { Action::Chat } else { Action::Side };
+                            self.sides.remove(&id);
+                            self.web.close(side);
+                            self.apply(ctx, action);
+                        }
+                    },
+                    17 => self.apply(ctx, Action::Fullscreen),
+                    18 => {
+                        let Some(origin) = self.win.tabs.active().and_then(|t| logins::safe_origin(&t.url)) else {
+                            return platform::message("Site controls", "Open a secure webpage to use site controls.");
+                        };
+                        let n = platform::menu(self.win.hwnd, &["Reset microphone permission", "Reset camera permission",
+                            "Reset location permission", "Reset notifications", "Clear site data…"]);
+                        if n == 0 || (n == 5 && !platform::ask("Clear site data", &format!("Clear cookies and storage for {origin}? You may be signed out."))) { return; }
+                        if !self.web.site_control(id, &origin, n) {
+                            platform::message("Site controls", "Could not change this site's settings.");
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
             Action::Forward => active.into_iter().for_each(|t| self.web.forward(t)),
             Action::Reload => active.into_iter().for_each(|t| self.web.reload(t)),
@@ -545,7 +729,9 @@ impl Aero {
     /// The settings (or the extensions), under the right end of the block or the page row while they're open.
     fn show_settings(&mut self, ctx: &egui::Context) {
         let (Some(since), Some(window)) = (self.win.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
-        let toolbar = if self.win.layout_page {
+        let toolbar = if self.win.inset_tab.is_some() {
+            Rect::from_center_size(window.center(), Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H))
+        } else if self.win.layout_page {
             Rect::from_min_max(window.min, Pos2::new(window.right() - 8.0, window.top() + theme::ROW_H))
         } else {
             Rect::from_min_size(
@@ -580,7 +766,11 @@ impl Aero {
         let before = self.settings.clone();
         let (click, focused) = chrome::settings_panel(ctx, toolbar, work_area, &mut self.settings, self.banner.as_ref().map(|b| b.1));
         if self.settings != before {
-            ctx.request_repaint(); // the block shows the change at once
+            if self.settings.appearance != before.appearance {
+                ctx.set_theme(theme_preference(self.settings.appearance));
+            }
+            self.save_settings();
+            ctx.request_repaint();
         }
         if self.settings.block_ads != before.block_ads {
             self.web.set_blocking(self.settings.block_ads);
@@ -837,7 +1027,8 @@ impl Aero {
                 self.web.close(side);
             }
         }
-        self.web.side_key(side.is_some());
+        self.web.side_key(true);
+        self.side_color.clear();
         self.side = side.map(|s| {
             let px = s.icon.as_deref().and_then(|b| platform::decode_image(b, 64));
             let icon = px.map(|px| ctx.load_texture("side", egui::ColorImage::from_rgba_unmultiplied([64, 64], &px), egui::TextureOptions::LINEAR));
@@ -870,6 +1061,7 @@ impl Aero {
             return;
         }
         self.web.close(id);
+        self.side_color.remove(&id);
         if let Some((side, _)) = self.sides.remove(&id) {
             self.web.close(side);
         }
@@ -894,7 +1086,7 @@ impl Aero {
             WebEvent::Visited(tab, url) => {
                 let host = address::display_parts(&url).0;
                 let page = self.pages.entry(tab).or_default();
-                if self.remember && page.visited != host && self.sites.visit(&url) {
+                if self.remember && self.settings.remember_sites && page.visited != host && self.sites.visit(&url) {
                     if let Err(e) = blocker::write_atomic(&sites_file(), self.sites.to_text().as_bytes()) {
                         eprintln!("aero: couldn't save visited sites: {e}");
                     }
@@ -904,8 +1096,8 @@ impl Aero {
             WebEvent::Download(d) => match self.downloads.iter_mut().find(|o| o.id == d.id) {
                 Some(old) => *old = d,
                 None => {
-                    if self.downloads.iter().all(|o| o.done == Some(true)) {
-                        self.downloads.clear();
+                    if self.downloads.len() >= 100 {
+                        if let Some(i) = self.downloads.iter().position(|o| o.done.is_some()) { self.downloads.remove(i); }
                     }
                     self.downloads.push(d);
                 }
@@ -956,6 +1148,17 @@ impl Aero {
             }
             WebEvent::ExtensionFailed(id) => {
                 if let Some(i) = self.extensions.iter().position(|e| e.id == id) {
+                    let dir = extensions::folder(&id);
+                    if dir.with_extension("old").exists() {
+                        if let Some(page) = extensions::rollback(&dir) {
+                            self.extensions[i].page = page;
+                            self.save_extensions();
+                            platform::message("Extension update", "The update failed. Restart Aero to use the previous version.");
+                        } else {
+                            platform::message("Extension update", "The update failed. The previous version is still in the backup folder.");
+                        }
+                        return;
+                    }
                     let e = self.extensions.remove(i);
                     self.save_extensions();
                     let _ = std::fs::remove_dir_all(extensions::folder(&id));
@@ -1000,7 +1203,7 @@ impl Aero {
                 }
                 self.pages.entry(tab).or_default().icon = icon;
             }
-            WebEvent::Popup(popup, url) => {
+            WebEvent::Popup(opener, popup, url) => {
                 self.stop_finding();
                 // Its address shows once the site answers: until then the page that opened it can write
                 // whatever it likes there, and that mustn't pass for the site.
@@ -1008,8 +1211,8 @@ impl Aero {
                 let id = self.win.tabs.open(&address::display_parts(&url).0, "about:blank");
                 self.web.adopt(popup, id);
                 // A tab Claude opens to work in, beside its panel (see claude-shim.js): not in your way.
-                if let Some(here) = here.filter(|t| url == "about:blank#aero-background" && self.sides.contains_key(t)) {
-                    self.web.keep(id);
+                if let Some(here) = here.filter(|t| *t == opener && url == "about:blank#aero-background" && self.sides.contains_key(t)) {
+                    self.web.keep(id, opener);
                     self.win.tabs.activate(here);
                 }
             }
@@ -1043,6 +1246,20 @@ impl Aero {
                 self.close_tab(ctx, tab);
             }
             // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
+            WebEvent::SearchSelection(_, query) => {
+                let url = format!("{}{}", SEARCH[self.settings.search].1, address::encode(&query));
+                let id = self.win.tabs.open_new_tab();
+                self.open(id, &url);
+            }
+            WebEvent::Video(id, full) => {
+                if full && self.win.tabs.is_active(id) && self.win.fullscreen.is_none() {
+                    self.apply(ctx, Action::Fullscreen);
+                    if self.win.fullscreen.is_some() { self.win.video = Some(id); }
+                } else if !full && self.win.video == Some(id) {
+                    self.win.video = None;
+                    if self.win.fullscreen.is_some() { self.apply(ctx, Action::Fullscreen); }
+                }
+            }
             WebEvent::Key(modifiers, key) => ctx.input_mut(|i| {
                 i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
             }),
@@ -1058,9 +1275,23 @@ impl Aero {
     }
 
     /// Grows into the page layout when the active tab has a page, and shrinks back to the
-    /// search block for a new tab (or when no page is left).
+    /// search block for a new tab in a normal window.
     fn update_layout(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
-        let want_page = self.win.tabs.active().is_some_and(|t| !t.url.is_empty());
+        let tab = self.win.tabs.active();
+        let want_page = tab.is_some_and(|t| !t.url.is_empty());
+        let blank = tab.filter(|t| t.url.is_empty()).map(|t| t.id);
+        if self.win.video.is_some_and(|id| !self.win.tabs.is_active(id)) { self.apply(ctx, Action::Fullscreen); }
+        let large = self.win.fullscreen.is_some() || ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let inset = blank.filter(|_| large && self.win.layout_page && self.win.grow.is_none());
+        if self.win.inset_tab != inset {
+            self.win.inset_tab = inset;
+            if inset.is_some() {
+                self.win.input.clear();
+                self.win.focus_input = true;
+                ctx.data_mut(|d| d.insert_temp(chrome::uid("address-editing"), false));
+            }
+        }
+        if inset.is_some() { return; }
         let heading_to = self.win.grow.as_ref().map_or(self.win.layout_page, |g| g.to_page);
         if want_page != heading_to {
             let (outer, monitor, maximized) = ctx.input(|i| {
@@ -1074,11 +1305,11 @@ impl Aero {
                 // From exactly where the visible block is, so the switch of layout doesn't jump.
                 let from = Rect::from_min_size(outer.min + Vec2::splat(theme::PAD), Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H));
                 // Back to where the page window was, or 80% of the screen the first time.
-                // shortcut: assumes the window is on the main monitor at (0, 0); multi-monitor later.
+                let work = platform::work_area(self.win.hwnd, ctx.pixels_per_point()).unwrap_or(Rect::from_min_size(Pos2::ZERO, monitor));
                 let (to, maximize) = self.win.page_window.unwrap_or_else(|| {
-                    (Rect::from_center_size((monitor / 2.0).to_pos2(), monitor * theme::PAGE_SCREEN_SHARE), false)
+                    (Rect::from_center_size(work.center(), work.size() * theme::PAGE_SCREEN_SHARE), false)
                 });
-                let to = if maximize { Rect::from_min_size(Pos2::ZERO, monitor) } else { to };
+                let to = if maximize { work } else { to };
                 self.win.layout_page = true;
                 Grow { start: Instant::now(), from, to, to_page: true, maximize }
             } else {
@@ -1090,7 +1321,7 @@ impl Aero {
                 platform::style_window(frame, self.win.hwnd, false);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::ZERO)); // the block is smaller
                 let to = Rect::from_min_size(
-                    Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top().max(0.0) + 40.0),
+                    Pos2::new(outer.center().x - theme::WINDOW_W / 2.0, outer.top() + 40.0),
                     Vec2::new(theme::WINDOW_W, theme::WINDOW_H),
                 );
                 Grow { start: Instant::now(), from: outer, to, to_page: false, maximize: false }
@@ -1100,7 +1331,7 @@ impl Aero {
         }
 
         let Some(g) = &self.win.grow else { return };
-        let k = g.progress();
+        let k = if self.motion && self.settings.animations { g.progress() } else { 1.0 };
         let r = Rect::from_min_max(g.from.min.lerp(g.to.min, k), g.from.max.lerp(g.to.max, k));
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp).round() as i32;
@@ -1135,12 +1366,33 @@ impl Aero {
     fn row_palette(&self, ctx: &egui::Context) -> theme::Palette {
         let showing = self.win.layout_page && self.win.grow.is_none();
         let page = self.win.tabs.active().and_then(|t| self.pages.get(&t.id)).and_then(|p| p.color);
-        let dark = theme::rgb(theme::STRIP_FILL);
-        let target = page.filter(|_| showing).unwrap_or([dark.r(), dark.g(), dark.b()]);
+        let base = theme::Palette::for_theme(ctx.theme());
+        let Some([r, g, b]) = page.filter(|_| showing && self.settings.page_colors) else {
+            return base;
+        };
+        let tint = base.row.lerp_to_gamma(egui::Color32::from_rgb(r, g, b), 0.18);
+        if !self.motion || !self.settings.animations { return theme::Palette::on(tint); }
+        let target = [tint.r(), tint.g(), tint.b()];
         let c: Vec<u8> = (0..3)
-            .map(|i| ctx.animate_value_with_time(chrome::uid(("row-color", i)), target[i] as f32, 0.25).round() as u8)
+            .map(|i| ctx.animate_value_with_time(chrome::uid(("row-color", ctx.theme() == egui::Theme::Dark, i)), target[i] as f32, 0.25).round() as u8)
             .collect();
         theme::Palette::on(egui::Color32::from_rgb(c[0], c[1], c[2]))
+    }
+
+    /// Colours for the row's right end: the open panel's, eased in, or the row's own.
+    fn side_palette(&self, ctx: &egui::Context, row: theme::Palette) -> theme::Palette {
+        if !self.settings.page_colors { return row; }
+        let Some(&c) = self.win.tabs.active().and_then(|t| self.side_color.get(&t.id)) else { return row };
+        let open = self.win.layout_page && self.win.tabs.active().is_some_and(|t| self.sides.contains_key(&t.id));
+        if !self.motion || !self.settings.animations {
+            return if open { theme::Palette::on(row.row.lerp_to_gamma(egui::Color32::from_rgb(c[0], c[1], c[2]), 0.18)) } else { row };
+        }
+        let shown = ctx.animate_bool_with_time_and_easing(chrome::uid("side-glow"), open, GLOW_SECS, egui::emath::easing::cubic_in_out);
+        if shown <= 0.0 {
+            return row;
+        }
+        let c = [0, 1, 2].map(|i| ctx.animate_value_with_time(chrome::uid(("side-color", i)), c[i] as f32, GLOW_SECS).round() as u8);
+        theme::Palette::on(row.row.lerp_to_gamma(egui::Color32::from_rgb(c[0], c[1], c[2]), 0.18 * shown))
     }
 
     /// The loading line: creeps towards the end while loading, then fills and fades out.
@@ -1267,7 +1519,11 @@ impl Aero {
                 self.others.remove(i)
             } else if gone(&self.win) {
                 // egui needs its first window, so that one takes over another's tabs and place.
-                let next = self.others.remove(0);
+                let mut next = self.others.remove(0);
+                if let Some(placement) = next.fullscreen.take() { placement.restore(next.hwnd); }
+                if let Some(video) = next.video.take() {
+                    self.web.script(video, "if(document.fullscreenElement) document.exitFullscreen()");
+                }
                 platform::take_place(self.win.hwnd, next.hwnd);
                 platform::style_window(Some(frame), self.win.hwnd, next.layout_page);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(if next.layout_page { theme::PAGE_MIN.into() } else { Vec2::ZERO }));
@@ -1282,13 +1538,14 @@ impl Aero {
             // Out of the closing window first: pages that stay, and downloads still running.
             self.web.move_to(self.win.hwnd, &|id| self.win.owns(&self.sides, id) || old.owns(&self.sides, id));
             for tab in old.tabs.tabs() {
+                self.side_color.remove(&tab.id);
                 if let Some((side, _)) = self.sides.remove(&tab.id) {
                     self.web.close(side);
                 }
                 self.web.close(tab.id);
                 self.pages.remove(&tab.id);
             }
-            let text = session::to_text(&old.tabs);
+            let text = window_session(&old);
             if !text.is_empty() {
                 let before = self.just_closed.take().filter(|c| c.0.elapsed() < Duration::from_secs(10)).map_or(String::new(), |c| c.1);
                 self.just_closed = Some((Instant::now(), before + &text));
@@ -1306,10 +1563,25 @@ impl Aero {
         self.saved_at = Instant::now();
         self.just_closed.take_if(|c| c.0.elapsed() > Duration::from_secs(10));
         let closed = self.just_closed.iter().map(|c| c.1.clone());
-        let text: String = closed.chain(self.windows().map(|w| session::to_text(&w.tabs))).collect();
+        let text: String = closed.chain(self.windows().map(window_session)).collect();
         if let Err(e) = save_tabs(&session_file(), text, &mut self.saved) {
             eprintln!("aero: couldn't save tabs: {e}");
         }
+    }
+}
+
+fn window_session(w: &Win) -> String {
+    let tabs = session::to_text(&w.tabs);
+    if tabs.is_empty() { return tabs; }
+    let [x, y, r, b] = platform::window_rect(w.hwnd);
+    format!("#window\t{x}\t{y}\t{r}\t{b}\n{tabs}")
+}
+
+fn theme_preference(appearance: Appearance) -> egui::ThemePreference {
+    match appearance {
+        Appearance::System => egui::ThemePreference::System,
+        Appearance::Light => egui::ThemePreference::Light,
+        Appearance::Dark => egui::ThemePreference::Dark,
     }
 }
 
@@ -1471,6 +1743,28 @@ fn avatar_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHand
 }
 
 /// Where the page goes: everything under the top row, in physical pixels.
+/// Keep both panes usable in a narrow window. The divider takes one physical pixel.
+fn split_page(full: PxRect, wanted: i32) -> Option<(PxRect, PxRect)> {
+    let panel_width = wanted.min((full.w - 1) / 2);
+    if panel_width <= 0 { return None; }
+    let page = PxRect { w: full.w - panel_width - 1, ..full };
+    let panel = PxRect { x: full.x + page.w + 1, w: panel_width, ..full };
+    Some((page, panel))
+}
+
+#[test]
+fn split_page_fits_inside_the_window() {
+    let full = PxRect { x: 0, y: 44, w: 1000, h: 700 };
+    for (wanted, expected) in [(400, 400), (800, 499)] {
+        let (page, panel) = split_page(full, wanted).unwrap();
+        assert_eq!(panel.w, expected);
+        assert_eq!(page.w + 1, panel.x);
+        assert_eq!(panel.x + panel.w, full.w);
+        assert_eq!((panel.y, panel.h), (page.y, page.h));
+    }
+    assert!(split_page(PxRect { w: 2, ..full }, 400).is_none());
+}
+
 fn page_rect_px(ctx: &egui::Context) -> PxRect {
     let ppp = ctx.pixels_per_point();
     let size = ctx.content_rect().size();
@@ -1483,16 +1777,10 @@ const TIDY_AFTER: Duration = Duration::from_secs(5);
 
 const SIDE_SECS: f32 = 0.2;
 
+/// The row above the panel taking on its colour.
+const GLOW_SECS: f32 = 0.35;
+
 const SAVE_EVERY: Duration = Duration::from_secs(3);
-
-/// How wide the side panel and the edge beside it are, in physical pixels. The page keeps some room.
-fn side_size(ctx: &egui::Context, wanted: f32) -> (i32, i32) {
-    let room = ctx.content_rect().width() - SIDE_EDGE - 300.0;
-    let px = |points: f32| (points * ctx.pixels_per_point()).round() as i32;
-    (px(wanted.min(room).max(*SIDE_W.start())), px(SIDE_EDGE))
-}
-
-const SIDE_EDGE: f32 = 7.0;
 
 /// Where on a window the mouse holds it after tearing a tab off: on that tab.
 fn grip(page: bool) -> Vec2 {
@@ -1593,6 +1881,9 @@ impl Aero {
                 #[cfg(windows)]
                 platform::MAIN_WINDOW.store(self.win.hwnd, std::sync::atomic::Ordering::Relaxed);
             }
+            if self.win.number == 0 && self.win.place.is_positive() {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(self.win.place.min));
+            }
             platform::style_window(frame, self.win.hwnd, self.win.layout_page);
             if self.win.layout_page {
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(theme::PAGE_MIN.into()));
@@ -1640,7 +1931,29 @@ impl Aero {
             (_, Some(p)) if p.blocked > 0 => Some(format!("{} blocked", p.blocked)),
             _ => None,
         };
+        let palette = self.row_palette(&ctx);
+        let mut badges = HashMap::new();
+        let mut sharing = Vec::new();
+        for tab in self.win.tabs.tabs() {
+            let (bits, audio, unloaded) = self.web.status(tab.id);
+            let mut label = String::new();
+            if bits & 1 != 0 { label.push_str("Mic "); }
+            if bits & 2 != 0 { label.push_str("Cam "); }
+            if bits & 4 != 0 { label.push_str("Screen "); }
+            if bits != 0 { sharing.push((tab.id, format!("{} · {}", label.trim(), address::display_parts(&tab.url).0))); }
+            if audio { label.push_str("Audio "); }
+            if unloaded && !tab.url.is_empty() && !self.win.tabs.is_active(tab.id) { label.push_str("Idle "); }
+            if let Some((panel, _)) = self.sides.get(&tab.id) {
+                if !self.web.ready(*panel) { label.push_str("Loading panel… "); }
+                let (bits, sound, _) = self.web.status(*panel);
+                if bits != 0 { sharing.push((*panel, "Panel using media".to_owned())); }
+                if sound { label.push_str("Panel audio "); }
+            }
+            if !label.is_empty() { badges.insert(tab.id, label); }
+        }
+        let inset = self.win.inset_tab.is_some();
         let state = ChromeState {
+            badges,
             tabs: &self.win.tabs,
             sites: &self.sites,
             search: SEARCH[self.settings.search].0,
@@ -1648,33 +1961,53 @@ impl Aero {
             download: self.ring(),
             window_focused: focused,
             secure: active.as_ref().and_then(|(id, url)| self.web.secure(*id, url)),
-            page: self.page_amount(),
+            page: if inset { 0.0 } else { self.page_amount() },
             growing: self.win.grow.as_ref().is_some_and(|g| g.to_page),
             focus_input: self.win.focus_input,
             find: self.win.find.filter(|f| active.as_ref().is_some_and(|a| a.0 == f.0)).map(|f| (f.1, f.2)),
             can_go_back: page.is_some_and(|p| p.can_go_back),
-            palette: self.row_palette(&ctx),
+            palette,
+            side_palette: self.side_palette(&ctx, palette),
             blocked,
             loading: self.loading_line(&ctx),
             avatar: self.avatar.as_ref().map(|t| t.id()),
             icons: self.pages.iter().filter_map(|(id, p)| p.icon.as_ref().map(|(t, lum)| (*id, (t.id(), *lum)))).collect(),
-            side: self.side.as_ref().map(|(s, icon)| (s.name.as_str(), icon.as_ref().map(|i| i.id()), active.as_ref().is_some_and(|a| self.sides.contains_key(&a.0)))),
+            side: Some(match &self.side {
+                Some(_) if active.as_ref().is_some_and(|a| self.web.chat(a.0)) => ("ChatGPT", None, true),
+                Some((s, icon)) => (s.name.as_str(), icon.as_ref().map(|i| i.id()), active.as_ref().is_some_and(|a| self.sides.contains_key(&a.0))),
+                None => ("ChatGPT", None, active.as_ref().is_some_and(|a| self.web.chat(a.0))),
+            }),
         };
         let mut actions = Vec::new();
         chrome::shortcuts(&ctx, &self.win.tabs, &mut actions);
         let area = ui.max_rect();
-        chrome::show(ui, area, &state, &mut self.win.input, &mut actions);
-        if active.as_ref().is_some_and(|a| self.sides.contains_key(&a.0)) && state.page >= 1.0 {
-            let (w, edge) = side_size(&ctx, self.settings.side_w);
-            let right = area.right() - w as f32 / ctx.pixels_per_point();
-            let r = Rect::from_min_max(Pos2::new(right - edge as f32 / ctx.pixels_per_point(), area.top() + theme::ROW_H), Pos2::new(right, area.bottom()));
-            let (moved, done) = chrome::side_edge(ui, r, &state.palette);
-            if moved != 0.0 {
-                self.settings.side_w = (w as f32 / ctx.pixels_per_point() - moved).clamp(*SIDE_W.start(), *SIDE_W.end());
-                ctx.request_repaint();
-            }
-            if done {
-                self.save_settings();
+        if self.win.fullscreen.is_some() && !inset && !actions.contains(&Action::Fullscreen) && actions.iter().any(|a| matches!(a, Action::FocusAddress | Action::Find | Action::Side | Action::Chat)) {
+            actions.insert(0, Action::Fullscreen);
+        }
+        if self.win.fullscreen.is_some() || inset {
+            ui.painter().rect_filled(area, 0, theme::Palette::for_theme(ctx.theme()).row);
+        }
+        if inset {
+            let size = Vec2::new(theme::WINDOW_W, theme::WINDOW_H);
+            let block = Rect::from_center_size(area.center(), size);
+            chrome::show(ui, block, &state, &mut self.win.input, &mut actions);
+            if self.win.fullscreen.is_some() { actions.retain(|a| !matches!(a, Action::StartDrag | Action::DragLastTab)); }
+        } else if self.win.fullscreen.is_none() {
+            chrome::show(ui, area, &state, &mut self.win.input, &mut actions);
+        }
+        if !sharing.is_empty() && self.win.layout_page {
+            let y = area.top() + if self.win.fullscreen.is_some() || inset { 0.0 } else { theme::ROW_H };
+            let bar = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), 26.0));
+            ui.painter().rect_filled(bar, 0, egui::Color32::from_rgb(125, 39, 29));
+            let label = format!("{}    ·    Stop sharing", sharing.iter().map(|s| s.1.as_str()).collect::<Vec<_>>().join("  |  "));
+            ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, label, theme::semibold(12.5), egui::Color32::WHITE);
+            if ui.interact(bar, chrome::uid("stop-media"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let choice = if sharing.len() == 1 { 1 } else {
+                    platform::menu(self.win.hwnd, &sharing.iter().map(|s| s.1.as_str()).collect::<Vec<_>>())
+                };
+                if let Some((id, _)) = sharing.get(choice.wrapping_sub(1)) {
+                    self.web.script(*id, "window.dispatchEvent(new Event('aero-stop-media'))");
+                }
             }
         }
         if self.win.focus_input {
@@ -1687,6 +2020,9 @@ impl Aero {
         for a in actions {
             self.apply(&ctx, a);
         }
+        if active.as_ref().map(|a| a.0) != self.win.tabs.active().map(|t| t.id) {
+            ctx.request_repaint();
+        }
         // Start the engine while the first address is being typed, so the page opens sooner.
         if !self.win.input.is_empty() {
             self.web.warm_up();
@@ -1694,32 +2030,60 @@ impl Aero {
 
         // The page appears once the window has finished growing.
         let active = self.win.tabs.active().map(|t| (t.id, t.url.as_str()));
-        let page_open = self.win.layout_page && self.win.grow.is_none();
+        let page_open = self.win.layout_page && self.win.grow.is_none() && !inset;
         // The first window also looks after pages without a tab, which are finishing a download.
         let first = self.win.number == 0;
         if self.win.hwnd != 0 {
             let minimized = platform::is_minimized(self.win.hwnd); // see `logic`
             let mut page = page_rect_px(&ctx);
-            let side = active.and_then(|a| self.sides.get_mut(&a.0)).map(|(side, since)| {
-                let ready = self.web.ready(*side);
-                if !ready {
-                    *since = Instant::now(); // the slide waits until there is something to see
+            if self.win.fullscreen.is_some() { page.h += page.y; page.y = 0; }
+            if !sharing.is_empty() {
+                let inset = (26.0 * ctx.pixels_per_point()).round() as i32;
+                page.y += inset;
+                page.h = (page.h - inset).max(0);
+            }
+            let mut closing = false;
+            let side = active.filter(|_| page_open && !minimized && self.win.fullscreen.is_none()).and_then(|(id, _)| {
+                let (side, since) = self.sides.get_mut(&id)?;
+                if !self.web.ready(*side) {
+                    *since = Instant::now();
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return None;
                 }
-                // The page makes room at once, so it's laid out only once; the panel slides in.
-                let (w, edge) = side_size(&ctx, self.settings.side_w);
-                let left = (1.0 - (since.elapsed().as_secs_f32() / SIDE_SECS).min(1.0)).powi(3);
-                if ready && left > 0.0 {
-                    ctx.request_repaint();
+                let wanted = (self.settings.side_w * ctx.pixels_per_point()).round() as i32;
+                let end = self.win.panel_exit.filter(|e| e.0 == id);
+                let elapsed = end.map_or(*since, |e| e.1).elapsed().as_secs_f32();
+                let t = if self.motion && self.settings.animations { (elapsed / SIDE_SECS).min(1.0) } else { 1.0 };
+                if t < 1.0 { ctx.request_repaint(); }
+                if end.is_some() && t >= 1.0 { closing = true; return None; }
+                let slide = if end.is_some() { t.powi(3) } else { (1.0 - t).powi(3) };
+                let (content, panel) = split_page(page, wanted)?;
+                page = content;
+                let scale = ctx.pixels_per_point();
+                let divider = Rect::from_min_size(
+                    area.min + Vec2::new((page.x + page.w) as f32 / scale, page.y as f32 / scale),
+                    Vec2::new(1.0 / scale, page.h as f32 / scale),
+                );
+                ui.painter().rect_filled(divider, 0, palette.glyph.gamma_multiply(0.32));
+                if self.settings.page_colors && t >= 1.0 && self.side_seen.elapsed() >= Duration::from_secs(2) {
+                    self.side_seen = Instant::now();
+                    if let Some(color) = platform::shown_color(self.win.hwnd, panel.x, panel.y, panel.w) {
+                        self.side_color.insert(id, color);
+                    }
                 }
-                let full = page.w;
-                page.w = full - w - edge;
-                (*side, PxRect { x: full - w + (w as f32 * left) as i32, w, ..page })
+                Some((*side, PxRect { x: panel.x + (panel.w as f32 * slide).round() as i32, ..panel }))
             });
+            if self.win.panel_exit.is_some_and(|e| closing || active.is_none_or(|a| a.0 != e.0) || self.win.fullscreen.is_some()) {
+                let (id, _) = self.win.panel_exit.take().unwrap();
+                if let Some((panel, _)) = self.sides.remove(&id) { self.web.close(panel); }
+                self.side_color.remove(&id);
+                ctx.request_repaint();
+            }
             let mine = |id| self.win.owns(&self.sides, id) || (first && !self.others.iter().any(|w| w.owns(&self.sides, id)));
             self.web.layout(self.win.hwnd, &mine, active, page, side, page_open && !minimized);
         }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        platform::resize_edges(self.win.hwnd, (page_open && !maximized).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));
+        platform::resize_edges(self.win.hwnd, (page_open && !maximized && self.win.fullscreen.is_none()).then(|| (theme::EDGE * ctx.pixels_per_point()).round() as i32));
         if !page_open || active.map(|a| a.0) != self.win.offer.as_ref().map(|o| o.tab) {
             self.win.offer = None;
         }

@@ -70,5 +70,14 @@
     return Object.assign(g, JSON.parse(JSON.stringify({ title, color, collapsed })));
   }));
   put(tabGroups, 'move', id => chrome.tabGroups.get(id));
+  // Claude trusts its side panel because messages from it name no tab; the engine names one for Aero's.
+  // Runs before Claude's own listeners, which get the same sender. Claude's pop-up windows stay tabs.
+  if (!globalThis.document) {
+    const home = chrome.runtime.getURL('sidepanel.html?tabId=');
+    const fix = sender => { if (sender?.tab?.url?.startsWith(home)) delete sender.tab; };
+    chrome.runtime.onMessage.addListener((_, sender) => fix(sender));
+    chrome.runtime.onMessageExternal.addListener((_, sender) => fix(sender));
+    chrome.runtime.onConnect.addListener(port => fix(port.sender));
+  }
   if (!globalThis.document) tabs.onRemoved.addListener(id => change(s => { delete s.of[id]; tidy(s); }));
 })();

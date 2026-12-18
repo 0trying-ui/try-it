@@ -33,7 +33,7 @@ fn looks_like_host(text: &str) -> bool {
 }
 
 /// Query-string encoding: spaces become `+`, anything not plain ASCII becomes %XX.
-fn encode(text: &str) -> String {
+pub fn encode(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         match b {

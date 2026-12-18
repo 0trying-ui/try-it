@@ -34,6 +34,7 @@ jobs:
       - run: cargo test --locked --workspace
       # Uses the Edge and Node that come with the build machine.
       - run: node crates/aero-app/tests/logins.mjs
+      - run: node crates/aero-app/tests/claude-shim.mjs
       - run: cargo build --locked --release -p aero-app
       # The same file twice: Aero.exe runs as is; AeroSetup.exe (by its name) installs Aero.
       - name: Rename

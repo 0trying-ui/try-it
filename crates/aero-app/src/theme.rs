@@ -177,6 +177,13 @@ impl Palette {
         }
     }
 
+    pub fn for_theme(theme: egui::Theme) -> Self {
+        match theme {
+            egui::Theme::Dark => Self::dark(),
+            egui::Theme::Light => Self::on(rgb(0xf2f4f8)),
+        }
+    }
+
     pub fn dark() -> Self {
         Palette {
             row: rgb(STRIP_FILL),

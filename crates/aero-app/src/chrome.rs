@@ -3,11 +3,11 @@
 //! (log in, tabs, address, window buttons) above the page. While the window grows or shrinks,
 //! one turns into the other (`morph`). Returns what the user did.
 
-use crate::theme::{self as t, rgb};
+use crate::theme as t;
 use aero_core::address::{display_parts, keep_end};
 use aero_core::extensions::Extension;
 use aero_core::logins::Login;
-use aero_core::settings::{Settings, MAX_DIM, SEARCH};
+use aero_core::settings::{Appearance, Settings, MAX_DIM, SEARCH, SIDE_W};
 use aero_core::sites::Sites;
 use aero_core::tabs::{TabId, TabStrip};
 use std::collections::HashMap;
@@ -54,6 +54,15 @@ pub enum Action {
     Go(String),
     Login,
     FocusAddress,
+    AddressMenu,
+    Chat,
+    Bookmark,
+    Bookmarks,
+    History,
+    Print,
+    TabMenu(TabId),
+    PageFocus,
+    Fullscreen,
     Back,
     Forward,
     Reload,
@@ -86,6 +95,7 @@ pub enum Ring {
 pub struct ChromeState<'a> {
     pub tabs: &'a TabStrip,
     /// Visited sites, to finish their names while typing.
+    pub badges: HashMap<TabId, String>,
     pub sites: &'a Sites,
     /// The search engine's name, for the empty search bar.
     pub search: &'a str,
@@ -110,6 +120,8 @@ pub struct ChromeState<'a> {
     pub can_go_back: bool,
     /// Colours for the row: the page's own colour with a page open, dark otherwise.
     pub palette: t::Palette,
+    /// The same for the row's right end: an open side panel's colour, or `palette` again.
+    pub side_palette: t::Palette,
     /// The ad blocker's label for this page ("12 blocked", "Blocking off"), if any.
     pub blocked: Option<String>,
     /// The loading line under the row: how far along (0–1) and how visible (0–1).
@@ -260,7 +272,7 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
         out.push(Action::StartDrag);
     }
     if st.banner.is_none() {
-        ui.painter().rect_filled(g.bar, BAR_CORNERS, rgb(t::BAR_FILL));
+        ui.painter().rect_filled(g.bar, BAR_CORNERS, pal.pill);
     }
     banner(ui, g.bar.union(g.strip), t::RADIUS, 1.0, st);
     ui.painter().line_segment([g.bar.left_bottom(), g.bar.right_bottom()], Stroke::new(1.0, pal.line));
@@ -290,13 +302,15 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     let p = ui.painter();
     p.rect_filled(area, 0, pal.row); // also the page backdrop while it loads
     p.line_segment([g.row.left_bottom(), g.row.right_bottom()], Stroke::new(1.0, pal.line));
+    side_glow(p, g.row, g.pill, st);
+    let right = &st.side_palette; // for everything right of the address
 
     login_button(ui, g.login, st, out);
     if let (Some(r), Some(label)) = (g.blocked, &st.blocked) {
-        blocked_label(ui, label, r, pal, out);
+        blocked_label(ui, label, r, right, out);
     }
     if let (Some(r), Some(ring)) = (g.ring, st.download) {
-        download_ring(ui, r, ring, pal, out);
+        download_ring(ui, r, ring, right, out);
     }
     match st.find {
         Some(found) => find_box(ui, g.pill, st, found, input, out),
@@ -307,11 +321,11 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     back_button(ui, g.back, st.can_go_back, pal, out);
     reload_button(ui, g.reload, pal, out);
     if let (Some(r), Some((name, icon, open))) = (g.side, st.side) {
-        side_button(ui, r, name, icon, open, pal, out);
+        side_button(ui, r, name, icon, open, right, out);
     }
-    passwords_button(ui, g.passwords, pal, out);
-    extensions_button(ui, g.extensions, pal, out);
-    settings_button(ui, g.settings, pal, out);
+    passwords_button(ui, g.passwords, right, out);
+    extensions_button(ui, g.extensions, right, out);
+    settings_button(ui, g.settings, right, out);
     tabs_row(ui, g.tabs, g.row, st, out);
     loading_line(ui, g.row, st, 1.0);
 }
@@ -340,7 +354,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     // rises to become the row and covers it.
     let band = mix(b.strip, r.row);
     let bar = Rect::from_min_max(b.bar.min.lerp(band.min, gone), b.bar.max.lerp(band.max, gone));
-    painter.rect_filled(bar, BAR_CORNERS, rgb(t::BAR_FILL).gamma_multiply(bar_alpha * solid));
+    painter.rect_filled(bar, BAR_CORNERS, st.palette.pill.gamma_multiply(bar_alpha * solid));
     if bar_alpha > 0.0 {
         // The real text box, faded, so nothing jumps when the block takes over. Text and
         // outline come in later than the bar itself.
@@ -355,6 +369,8 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     painter.line_segment([band.left_top(), band.right_top()], Stroke::new(1.0, pal.line.gamma_multiply(1.0 - p)));
     painter.line_segment([band.left_bottom(), band.right_bottom()], Stroke::new(1.0, pal.line.gamma_multiply(p)));
     painter.rect_stroke(shape, radius, Stroke::new(1.0, pal.line.gamma_multiply(1.0 - p)), StrokeKind::Inside);
+    side_glow(&painter, band, r.pill, st);
+    let right = &st.side_palette;
 
     login_button(ui, mix(b.login, r.login), st, out);
     let marks = vec![
@@ -364,14 +380,14 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ];
     window_buttons(ui, marks, st, out);
 
-    passwords_button(ui, b.passwords.lerp(r.passwords, p), pal, out);
-    extensions_button(ui, b.extensions.lerp(r.extensions, p), pal, out);
-    settings_button(ui, b.settings.lerp(r.settings, p), pal, out);
+    passwords_button(ui, b.passwords.lerp(r.passwords, p), right, out);
+    extensions_button(ui, b.extensions.lerp(r.extensions, p), right, out);
+    settings_button(ui, b.settings.lerp(r.settings, p), right, out);
 
     let faded = ChromeState { palette: pal.faded(row_alpha), focus_input: false, ..st.clone() };
     ui.data_mut(|d| d.insert_temp(uid("address-editing"), false)); // the search bar has the text box
     if let (Some(rect), Some(label)) = (r.blocked, &st.blocked) {
-        blocked_label(ui, label, rect, &faded.palette, out);
+        blocked_label(ui, label, rect, &right.faded(row_alpha), out);
     }
     address_pill(ui, r.pill, &faded, &mut String::new(), out);
     back_button(ui, r.back, st.can_go_back, &faded.palette, out);
@@ -477,14 +493,7 @@ fn side_button(ui: &mut Ui, r: Rect, name: &str, icon: Option<egui::TextureId>, 
     if resp.clicked() {
         out.push(Action::Side);
     }
-}
-
-/// The edge between the page and a side panel. Returns how far it was dragged, and whether it was let go.
-pub fn side_edge(ui: &mut Ui, r: Rect, pal: &t::Palette) -> (f32, bool) {
-    let resp = ui.interact(r, uid("side-edge"), Sense::drag()).on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
-    let held = resp.hovered() || resp.dragged();
-    ui.painter().rect_filled(Rect::from_center_size(r.center(), Vec2::new(if held { 2.0 } else { 1.0 }, r.height())), 0, if held { pal.glyph } else { pal.line });
-    (resp.drag_delta().x, resp.drag_stopped())
+    if resp.secondary_clicked() { out.push(Action::AddressMenu); }
 }
 
 /// A key, for the saved passwords, in the same thin line.
@@ -560,13 +569,13 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
         .with_active(keyboard)
         .with_always_on_top();
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
-        let pal = t::Palette::on(rgb(t::BAR_FILL));
+        let pal = t::Palette::for_theme(ctx.theme());
         ui.painter().rect(ui.max_rect().shrink(0.5), 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
 
         let v = ui.visuals_mut();
         v.override_text_color = Some(pal.text);
-        v.selection.bg_fill = pal.text;
+        v.selection.bg_fill = pal.active;
         v.slider_trailing_fill = true;
         v.widgets.inactive.bg_fill = pal.tile_active;
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -594,51 +603,80 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
 /// `picture` is the least darkening yours needs, if you have one.
 /// Returns what was clicked, and whether the panel has the keyboard.
 pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
-    let height = if picture.is_some() { 388.0 } else { 332.0 };
     let least = picture.unwrap_or(0.0);
     let picture = picture.is_some();
-    s.dim = s.dim.max(least);
-    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, height, true, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, 394.0, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
-        ui.label(egui::RichText::new("Background picture").font(t::semibold(13.5)));
+        let section = |ui: &mut Ui, name: &str| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(name).font(t::semibold(13.5)));
+        };
+        let key = uid("settings-category");
+        let mut category = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Settings").font(t::semibold(20.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text("Close settings").clicked() {
+                    click = Some(Setting::Close);
+                }
+            });
+        });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
-                click = Some(Setting::Choose);
-            }
-            if picture && ui.button(text("Remove")).clicked() {
-                click = Some(Setting::Remove);
+            for (i, name) in ["Appearance", "Browsing", "Privacy"].into_iter().enumerate() {
+                if ui.selectable_label(category == i, text(name)).clicked() { category = i; }
             }
         });
-        if picture {
-            for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 20.0), Sense::hover());
-                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, t::regular(13.0), pal.text);
-                    let slider = ui.add(egui::Slider::new(value, range).show_value(false));
-                    slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+        ui.data_mut(|d| d.insert_temp(key, category));
+        ui.separator();
+        match category {
+            0 => {
+                section(ui, "Theme");
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in Appearance::OPTIONS {
+                        ui.selectable_value(&mut s.appearance, mode, text(label));
+                    }
                 });
-            }
-        }
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("Search with").font(t::semibold(13.5)));
-        ui.horizontal_wrapped(|ui| {
-            for (i, (name, _)) in SEARCH.iter().enumerate() {
-                let on = s.search == i;
-                let label = text(name).color(if on { pal.row } else { pal.text });
-                let b = ui.add(egui::Button::new(label).fill(if on { pal.text } else { pal.tile }));
-                b.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
-                if b.clicked() {
-                    s.search = i;
+                ui.checkbox(&mut s.page_colors, text("Tint toolbar with page colors"));
+                ui.checkbox(&mut s.animations, text("Animate window and side panel"));
+                section(ui, "Background picture");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
+                        click = Some(Setting::Choose);
+                    }
+                    if picture && ui.button(text("Remove")).clicked() { click = Some(Setting::Remove); }
+                });
+                if picture {
+                    for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
+                        ui.horizontal(|ui| {
+                            ui.label(text(name));
+                            let slider = ui.add(egui::Slider::new(value, range).show_value(false));
+                            slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+                        });
+                    }
                 }
             }
-        });
-        ui.add_space(6.0);
-        ui.checkbox(&mut s.restore, egui::RichText::new("Open last time's tabs at start").font(t::semibold(13.5)));
-        ui.checkbox(&mut s.block_ads, egui::RichText::new("Block ads and trackers").font(t::semibold(13.5)));
-        ui.checkbox(&mut s.save_logins, egui::RichText::new("Offer to save passwords").font(t::semibold(13.5)));
-        ui.checkbox(&mut s.low_memory, egui::RichText::new("Use less memory").font(t::semibold(13.5)));
-        ui.label(text("After restart, older tabs reload after 5 minutes away. Unsaved edits may be lost. Video and scrolling may be less smooth.").color(pal.dim));
+            1 => {
+                section(ui, "Search engine");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (name, _)) in SEARCH.iter().enumerate() {
+                        ui.selectable_value(&mut s.search, i, text(name));
+                    }
+                });
+                section(ui, "Tabs and side panel");
+                ui.checkbox(&mut s.restore, text("Restore tabs at launch"));
+                ui.add(egui::Slider::new(&mut s.side_w, SIDE_W).text("Panel width").suffix(" px"));
+                section(ui, "Performance");
+                ui.checkbox(&mut s.low_memory, text("Use less memory after restart"));
+                ui.label(text("Idle tabs unload sooner. Unsaved edits in those tabs may be lost.").color(pal.dim));
+            }
+            _ => {
+                ui.checkbox(&mut s.block_ads, text("Block ads and trackers"));
+                ui.checkbox(&mut s.save_logins, text("Offer to save passwords"));
+                ui.checkbox(&mut s.remember_sites, text("Remember new sites for suggestions"));
+                ui.label(text("Manage saved passwords and visited sites from the browser toolbar.").color(pal.dim));
+            }
+        }
         click
     });
     (click.or(esc.then_some(Setting::Close)), focused)
@@ -931,7 +969,7 @@ pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], se
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
     }
     ctx.show_viewport_immediate(id, builder, |ui, _| {
-        let (pal, area) = (t::Palette::on(t::rgb(t::BAR_FILL)), ui.max_rect());
+        let (pal, area) = (t::Palette::for_theme(ctx.theme()), ui.max_rect());
         ui.painter().rect(area.shrink(0.5), 9, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (up, down, enter, esc, focused) = ui.input(|i| {
             let k = |k| i.key_pressed(k);
@@ -1070,6 +1108,7 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
     ui.visuals_mut().selection.stroke.color = pal.text;
     ui.visuals_mut().weak_text_color = Some(pal.dim); // the hint
     let resp = ui.put(r, edit);
+    if resp.secondary_clicked() { out.push(Action::AddressMenu); }
     // Select it all, so typing replaces the old address. egui drops a selection made before the
     // box has the keyboard, so this waits until it does.
     let select = uid("address-select-all");
@@ -1165,7 +1204,16 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
     let mut editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     let url = st.tabs.active().map(|t| t.url.as_str()).unwrap_or("");
     let resp = ui.interact(r, uid("address-pill"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
-    if (resp.clicked() || st.focus_input) && !editing {
+    if resp.secondary_clicked() { out.push(Action::AddressMenu); }
+    let first = resp.clicked() && !editing;
+    if first { out.push(Action::FocusAddress); }
+    if editing && ui.input(|i| i.key_pressed(Key::Escape)) {
+        input.clear();
+        ui.memory_mut(|m| m.surrender_focus(uid("address-input")));
+        out.push(Action::PageFocus);
+        editing = false;
+    }
+    if (first || st.focus_input) && !editing {
         editing = true;
         *input = url.to_owned();
     }
@@ -1173,7 +1221,7 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
 
     let text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), r.max - Vec2::new(12.0, 0.0));
     if editing {
-        let focused = text_input(ui, text_r, input, resp.clicked() || st.focus_input, 13.5, pal, st.sites, st.search, out);
+        let focused = text_input(ui, text_r, input, first || st.focus_input, 13.5, pal, st.sites, st.search, out);
         if focused {
             ui.painter().rect_stroke(r, 10, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
         } else if !resp.clicked() && !st.focus_input {
@@ -1213,7 +1261,7 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
 
 /// Plain Windows-style marks: no circles, no hover highlight. Each comes with how visible it is.
 fn window_buttons(ui: &mut Ui, marks: Vec<(Action, Pos2, f32)>, st: &ChromeState<'_>, out: &mut Vec<Action>) {
-    let pal = &st.palette;
+    let pal = &st.side_palette;
     let color = if st.window_focused { pal.glyph } else { pal.dim };
     let r = t::BTN_D / 2.0;
     for (i, (action, c, alpha)) in marks.into_iter().enumerate() {
@@ -1396,7 +1444,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         if text_right - text_left > 12.0 {
             let color = if active { pal.text } else { pal.dim };
             let mut job = LayoutJob::single_section(
-                tab.title.clone(),
+                format!("{}{}{}", st.badges.get(&tab.id).map_or("", String::as_str), if tab.pinned { "◆ " } else { "" }, tab.title),
                 TextFormat { font_id: t::regular(12.5), color, ..Default::default() },
             );
             job.wrap.max_width = text_right - text_left;
@@ -1408,6 +1456,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
             p.galley(pos, galley, color);
         }
 
+        if resp.secondary_clicked() { out.push(Action::TabMenu(tab.id)); }
         if resp.dragged_by(egui::PointerButton::Primary) {
             let out_of_row = ui.input(|i| i.pointer.latest_pos()).is_some_and(|at| !wheel_area.expand(TEAR_AFTER).contains(at));
             if tabs.len() == 1 {
@@ -1462,6 +1511,30 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
     }
 }
 
+/// The row melts into an open side panel's colour: all of it right of the address, easing in behind it.
+fn side_glow(p: &egui::Painter, row: Rect, pill: Rect, st: &ChromeState<'_>) {
+    let (from, to) = (st.palette.row, st.side_palette.row);
+    if from == to || pill.width() <= 0.0 {
+        return;
+    }
+    const STEPS: u32 = 24; // enough that the curve looks smooth
+    let bottom = row.bottom() + 1.0; // over the line under the row too, so the panel and the row are one
+    let mut m = egui::Mesh::default();
+    for i in 0..=STEPS {
+        let k = i as f32 / STEPS as f32;
+        let color = to.gamma_multiply(k * k * (3.0 - 2.0 * k));
+        let x = pill.left() + pill.width() * k;
+        m.colored_vertex(Pos2::new(x, row.top()), color);
+        m.colored_vertex(Pos2::new(x, bottom), color);
+        if i > 0 {
+            m.add_triangle(2 * i - 2, 2 * i - 1, 2 * i);
+            m.add_triangle(2 * i - 1, 2 * i, 2 * i + 1);
+        }
+    }
+    p.add(m);
+    p.rect_filled(Rect::from_min_max(Pos2::new(pill.right(), row.top()), Pos2::new(row.right(), bottom)), 0, to);
+}
+
 /// A horizontal gradient from `color` on one side to see-through on the other.
 fn fade(p: &egui::Painter, r: Rect, color: Color32, solid_left: bool) {
     let (l, rt) = if solid_left { (color, Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, color) };
@@ -1479,6 +1552,7 @@ fn fade(p: &egui::Painter, r: Rect, color: Color32, solid_left: bool) {
 pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
     use egui::Modifiers;
     ctx.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::F11) { out.push(Action::Fullscreen); }
         if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
             out.push(Action::Back);
         }
@@ -1491,9 +1565,15 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         if i.consume_key(Modifiers::COMMAND, Key::L) {
             out.push(Action::FocusAddress);
         }
-        if i.consume_key(Modifiers::COMMAND, Key::E) {
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) { out.push(Action::Chat); }
+        else if i.consume_key(Modifiers::COMMAND, Key::E) {
             out.push(Action::Side);
         }
+        if i.consume_key(Modifiers::COMMAND, Key::H) { out.push(Action::History); }
+        if i.consume_key(Modifiers::COMMAND, Key::J) { out.push(Action::Downloads); }
+        if i.consume_key(Modifiers::COMMAND, Key::P) { out.push(Action::Print); }
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D) { out.push(Action::Bookmarks); }
+        else if i.consume_key(Modifiers::COMMAND, Key::D) { out.push(Action::Bookmark); }
         if i.consume_key(Modifiers::COMMAND, Key::F) {
             out.push(Action::Find);
         }
@@ -1593,6 +1673,7 @@ mod tests {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 600.0));
         let st = ChromeState {
             tabs: &tabs,
+            badges: HashMap::new(),
             sites: &sites,
             search: "Google",
             banner: None,
@@ -1604,7 +1685,8 @@ mod tests {
             focus_input: false,
             find: None,
             can_go_back: false,
-            palette: t::Palette::on(rgb(t::STRIP_FILL)),
+            palette: t::Palette::dark(),
+            side_palette: t::Palette::dark(),
             blocked: None,
             loading: None,
             avatar: None,
@@ -1620,7 +1702,7 @@ mod tests {
                 down = press;
                 events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: press, modifiers: Default::default() });
             }
-            let raw = egui::RawInput { screen_rect: Some(area), time: Some(i as f64), events, ..Default::default() };
+            let raw = egui::RawInput { screen_rect: Some(area), time: Some(i as f64 * 0.1), events, ..Default::default() };
             let mut out = Vec::new();
             let mut drawn = ctx.run_ui(raw, |ui| show(ui, area, &st, &mut String::new(), &mut out));
             drawn.textures_delta.clear(); // These tests inspect shapes without a renderer.
@@ -1636,6 +1718,12 @@ mod tests {
             let frames = mouse_over_row(&[(x as f32, false); 8]);
             assert!(frames[4].0 == frames[5].0 && frames[5].0 == frames[6].0 && frames[6].0 == frames[7].0, "flickers at {x}");
         }
+    }
+
+    #[test]
+    fn clicking_the_address_requests_keyboard_focus() {
+        let frames = mouse_over_row(&[(900.0, false), (900.0, false), (900.0, true), (900.0, false)]);
+        assert!(frames.iter().any(|f| f.1.contains(&Action::FocusAddress)));
     }
 
     #[test]

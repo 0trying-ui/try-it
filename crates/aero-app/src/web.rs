@@ -14,13 +14,15 @@ pub enum WebEvent {
     Address(TabId, String),
     History { tab: TabId, back: bool },
     Loading(TabId, bool),
+    Video(TabId, bool),
+    SearchSelection(TabId, String),
     /// The colour along the page's top edge, for the top row.
     Color(TabId, [u8; 3]),
     /// Requests blocked on the tab's current page.
     Blocked(TabId, u32),
     /// A page opened a new window (a link with target=_blank, a sign-in popup): open it as a tab
     /// with [`Web::adopt`].
-    Popup(PopupId, String),
+    Popup(TabId, PopupId, String),
     /// The page's site icon as PNG bytes (empty: it has none).
     Icon(TabId, Vec<u8>),
     /// Find in page: which match is selected (from 1; 0 = none), and how many there are.
@@ -56,9 +58,10 @@ impl WebEvent {
     pub fn tab(&self) -> Option<TabId> {
         use WebEvent::*;
         match self {
-            Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) => Some(*t),
+            SearchSelection(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) => Some(*t),
             History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) | AddExtension(tab) | LoginUsed(tab, _) => Some(*tab),
-            Popup(..) | Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
+            Popup(t, ..) => Some(*t),
+            Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
         }
     }
 }
@@ -80,6 +83,7 @@ pub struct LoginBox {
 pub struct Download {
     pub id: u64,
     pub file: std::path::PathBuf,
+    pub url: String,
     pub got: i64,
     /// 0 or less: the site didn't say.
     pub total: i64,
@@ -105,8 +109,13 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
     let key = match (ctrl, alt, vk) {
         (false, true, 0x25) => Key::ArrowLeft,
         (false, true, 0x27) => Key::ArrowRight,
+        (false, false, 0x7A) => Key::F11,
         (false, false, 0x74) => Key::F5,
         (true, false, 0x09) => Key::Tab,
+        (true, false, 0x44) => Key::D,
+        (true, false, 0x48) => Key::H,
+        (true, false, 0x4A) => Key::J,
+        (true, false, 0x50) => Key::P,
         (true, false, 0x45) => Key::E,
         (true, false, 0x46) => Key::F,
         (true, false, 0x4E) => Key::N,
@@ -240,7 +249,9 @@ mod imp {
         Message(TabId, String),
         RendererGone(TabId),
         BrowserGone,
-        Popup(PopupId, String, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral),
+        Media(TabId, u8),
+        Audio(TabId, bool),
+        Popup(TabId, PopupId, String, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral),
     }
 
     /// Shared with the callbacks.
@@ -300,6 +311,8 @@ mod imp {
         shown: bool,
         bounds: Option<PxRect>,
         hidden_since: Instant,
+        capture: u8,
+        audible: bool,
         suspended: bool,
         /// The global blocking setting changed since this page was loaded.
         reload_for_blocking: bool,
@@ -326,7 +339,8 @@ mod imp {
         extensions_set: bool,
         sides: HashMap<TabId, Side>,
         /// Tabs an extension opened to work in: drawn also while another tab shows.
-        kept: HashSet<TabId>,
+        muted_tabs: HashSet<TabId>,
+        kept: HashMap<TabId, TabId>,
     }
 
     /// An extension's panel beside a page. It has to be told the engine's own number for the page's tab,
@@ -377,7 +391,8 @@ mod imp {
                 filters,
                 extensions_set: false,
                 sides: HashMap::new(),
-                kept: HashSet::new(),
+                muted_tabs: HashSet::new(),
+                kept: HashMap::new(),
             }
         }
 
@@ -470,7 +485,7 @@ mod imp {
             };
             let Ok(webview) = (unsafe { controller.CoreWebView2() }) else { return };
             let Env::Ready(env) = &self.env else { return };
-            if let Err(e) = unsafe { wire(&self.shared, env, tab, &controller, &webview) } {
+            if let Err(e) = unsafe { wire(&self.shared, env, tab, &controller, &webview, self.sides.contains_key(&tab)) } {
                 eprintln!("aero: setting up a page failed: {e:?}");
             }
             if !std::mem::replace(&mut self.extensions_set, true) {
@@ -500,18 +515,22 @@ mod imp {
                 shown: false,
                 bounds: None,
                 hidden_since: Instant::now(),
+                capture: 0,
+                audible: false,
                 suspended: false,
                 reload_for_blocking: false,
                 problem: None,
             };
             self.views.insert(tab, view);
+            if self.muted_tabs.contains(&tab) { self.mute(tab, true); }
         }
 
         pub fn close(&mut self, tab: TabId) {
             self.pending.remove(&tab);
+            self.muted_tabs.remove(&tab);
             self.kept.remove(&tab);
-            if self.sides.remove(&tab).is_some() && self.sides.is_empty() {
-                self.kept.clear(); // its work ends with it
+            if let Some(panel) = self.sides.remove(&tab) {
+                self.kept.retain(|_, owner| *owner != panel.page);
             }
             if self.shared.downloads.borrow().values().any(|d| d.0 == tab) {
                 if let Some(v) = self.views.get(&tab) {
@@ -526,8 +545,8 @@ mod imp {
         }
 
         /// Keeps a background tab drawn, as an extension works in it.
-        pub fn keep(&mut self, tab: TabId) {
-            self.kept.insert(tab);
+        pub fn keep(&mut self, tab: TabId, owner: TabId) {
+            self.kept.insert(tab, owner);
         }
 
         /// Whether the tab's page has something to show.
@@ -540,6 +559,15 @@ mod imp {
         }
 
         /// Opens an extension's panel, as `side`, for the page in the tab `page`.
+        pub fn chat(&self, page: TabId) -> bool {
+            self.sides.values().any(|s| s.page == page && s.path.is_empty())
+        }
+
+        pub fn open_chat(&mut self, parent: isize, side: TabId, page: TabId) {
+            self.sides.insert(side, Side { page, path: String::new(), for_tab: false, found: true });
+            self.navigate(parent, side, "https://chatgpt.com/");
+        }
+
         pub fn open_side(&mut self, parent: isize, side: TabId, page: TabId, ext: &crate::extensions::Side) {
             self.sides.insert(side, Side { page, path: ext.page.clone(), for_tab: ext.for_tab, found: false });
             self.navigate(parent, side, &format!("chrome-extension://{}/manifest.json", ext.id));
@@ -618,7 +646,7 @@ mod imp {
                 unsafe {
                     let place = if active == Some(tab) { Some(rect) } else { side.filter(|s| s.0 == tab).map(|s| s.1) };
                     // Pages an extension works on go on being drawn below the window, or it couldn't see them.
-                    let worked_on = self.kept.contains(&tab) || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab);
+                    let worked_on = self.kept.contains_key(&tab) || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab);
                     let aside = worked_on.then_some(PxRect { y: rect.y + 2 * rect.h.max(1), ..rect });
                     let shows = place.is_some();
                     if let Some(rect) = place.or(aside).filter(|_| visible) {
@@ -628,6 +656,7 @@ mod imp {
                         if v.bounds != Some(at) {
                             let r = RECT { left: at.x, top: at.y, right: at.x + at.w, bottom: at.y + at.h };
                             let _ = v.controller.SetBounds(r);
+                            let _ = v.controller.NotifyParentWindowPositionChanged();
                             v.bounds = Some(at);
                         }
                         if !v.shown {
@@ -657,7 +686,7 @@ mod imp {
                         v.hidden_since = now;
                     }
                     // Only background tabs sleep, and not while an extension's panel works on them.
-                    if active == Some(tab) || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab) {
+                    if active == Some(tab) || v.capture != 0 || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab) {
                         continue;
                     }
                     let hidden = now - v.hidden_since;
@@ -724,6 +753,10 @@ mod imp {
                         // Aero's own pages load as about:blank; keep showing the address they stand for.
                         let url = match self.views.get(&tab).and_then(|v| v.problem.as_ref()) {
                             Some((failed, _)) if url == "about:blank" => failed.clone(),
+                            // Some data documents report an empty Source. An empty address means
+                            // a new tab to Aero, so never turn a loaded document into one.
+                            _ if url.is_empty() => self.shared.page.borrow().get(&tab)
+                                .filter(|u| u.starts_with("data:")).cloned().unwrap_or_else(|| "about:blank".to_owned()),
                             _ => {
                                 self.shared.page.borrow_mut().insert(tab, url.clone());
                                 url
@@ -731,6 +764,8 @@ mod imp {
                         };
                         out.push(WebEvent::Address(tab, url));
                     }
+                    Note::Media(tab, bits) => if let Some(v) = self.views.get_mut(&tab) { v.capture = bits; },
+                    Note::Audio(tab, audible) => if let Some(v) = self.views.get_mut(&tab) { v.audible = audible; },
                     Note::Started(tab) => {
                         out.push(WebEvent::Loading(tab, true));
                         out.push(WebEvent::Blocked(tab, 0));
@@ -740,6 +775,7 @@ mod imp {
                     Note::Finished(tab, ..) if self.sides.get(&tab).is_some_and(|s| !s.found) => self.find_page(tab),
                     Note::Ready(tab) if self.sides.get(&tab).is_some_and(|s| !s.found) => {}
                     Note::Content(tab) => {
+                        if let Some(v) = self.views.get_mut(&tab) { v.capture = 0; }
                         if let Some(v) = self.views.get_mut(&tab) {
                             v.content_at = Some(Instant::now());
                             self.shared.ctx.request_repaint_after(SHOW_AFTER);
@@ -768,9 +804,13 @@ mod imp {
                         out.push(WebEvent::Loading(tab, false));
                     }
                     Note::BrowserGone => self.restart(&mut out),
-                    Note::Popup(id, url, args, deferral) => {
+                    Note::Popup(opener, id, url, args, deferral) => {
+                        if !self.views.contains_key(&opener) {
+                            unsafe { let _ = args.SetHandled(true); let _ = deferral.Complete(); }
+                            continue;
+                        }
                         self.popups.insert(id, (args, deferral));
-                        out.push(WebEvent::Popup(id, url));
+                        out.push(WebEvent::Popup(self.sides.get(&opener).map_or(opener, |s| s.page), id, url));
                     }
                 }
             }
@@ -953,6 +993,76 @@ mod imp {
             }
         }
 
+        pub fn status(&self, tab: TabId) -> (u8, bool, bool) {
+            self.views.get(&tab).map_or((0, false, true), |v| (v.capture, v.audible, false))
+        }
+
+        pub fn cancel_download(&self, id: u64) {
+            let op = self.shared.downloads.borrow().get(&id).map(|d| d.1.clone());
+            if let Some(op) = op { let _ = unsafe { op.Cancel() }; }
+        }
+
+        pub fn script(&self, tab: TabId, code: &str) {
+            if let Some(v) = self.views.get(&tab) {
+                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = unsafe { v.webview.ExecuteScript(&HSTRING::from(code), &done) };
+            }
+        }
+
+        pub fn muted(&self, tab: TabId) -> bool {
+            if self.muted_tabs.contains(&tab) { return true; }
+            let mut muted = Default::default();
+            self.views.get(&tab).is_some_and(|v| unsafe {
+                v.webview.cast::<ICoreWebView2_8>().is_ok_and(|w| w.IsMuted(&mut muted).is_ok() && muted.as_bool())
+            })
+        }
+
+        pub fn mute(&mut self, tab: TabId, value: bool) {
+            if value { self.muted_tabs.insert(tab); } else { self.muted_tabs.remove(&tab); }
+            if let Some(w) = self.views.get(&tab).and_then(|v| v.webview.cast::<ICoreWebView2_8>().ok()) {
+                let _ = unsafe { w.SetIsMuted(value) };
+            }
+        }
+
+        pub fn site_control(&self, tab: TabId, origin: &str, option: usize) -> bool {
+            let Some(v) = self.views.get(&tab) else { return false };
+            unsafe {
+                let mut p = PWSTR::null();
+                if v.webview.Source(&mut p).is_err() || safe_origin(&take_pwstr(p)).as_deref() != Some(origin) { return false; }
+                if option == 5 {
+                    let args = serde_json::json!({"origin":origin, "storageTypes":"all"}).to_string();
+                    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
+                        if result.is_err() { crate::platform::message("Site data", "The site data could not be cleared."); }
+                        Ok(())
+                    }));
+                    return v.webview.CallDevToolsProtocolMethod(w!("Storage.clearDataForOrigin"), &HSTRING::from(args), &done).is_ok();
+                }
+                let Ok(profile) = v.webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile4>()) else { return false };
+                let kind = match option {
+                    1 => COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                    2 => COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+                    3 => COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+                    4 => COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                    _ => return false,
+                };
+                let done = SetPermissionStateCompletedHandler::create(Box::new(|result| {
+                    if result.is_err() { crate::platform::message("Site permissions", "The permission could not be reset."); }
+                    Ok(())
+                }));
+                profile.SetPermissionState(kind, &HSTRING::from(origin), COREWEBVIEW2_PERMISSION_STATE_DEFAULT, &done).is_ok()
+            }
+        }
+
+        pub fn zoom(&self, tab: TabId, factor: f64) {
+            if let Some(v) = self.views.get(&tab) {
+                let mut zoom = 1.0;
+                unsafe {
+                    let _ = v.controller.ZoomFactor(&mut zoom);
+                    let _ = v.controller.SetZoomFactor(if factor == 0.0 { 1.0 } else { (zoom * factor).clamp(0.25, 5.0) });
+                }
+            }
+        }
+
         pub fn reload(&mut self, tab: TabId) {
             let retry = self.views.get(&tab).and_then(|v| v.problem.as_ref().map(|p| p.0.clone()));
             match (retry, self.views.get_mut(&tab)) {
@@ -1089,10 +1199,53 @@ mod imp {
         tab: TabId,
         controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
+        panel: bool,
     ) -> windows::core::Result<()> {
         let mut token = 0i64;
-        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-            c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
+        if panel {
+            if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 24, G: 24, B: 26 });
+            }
+        } else if let (Ok(w11), Ok(e9)) = (webview.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
+            let s = shared.clone();
+            let menu = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let target = args.ContextMenuTarget()?;
+                let mut selected = BOOL(0);
+                target.HasSelection(&mut selected)?;
+                if !selected.as_bool() { return Ok(()); }
+                let mut text = PWSTR::null();
+                target.SelectionText(&mut text)?;
+                let query: String = take_pwstr(text).trim().chars().take(2048).collect();
+                if query.is_empty() { return Ok(()); }
+                let item = e9.CreateContextMenuItem(w!("Search the web for selection"), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+                let s = s.clone();
+                let clicked = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                    s.note(Note::App(WebEvent::SearchSelection(tab, query.clone())));
+                    Ok(())
+                }));
+                item.add_CustomItemSelected(&clicked, &mut 0)?;
+                args.MenuItems()?.InsertValueAtIndex(0, &item)
+            }));
+            let _ = w11.add_ContextMenuRequested(&menu, &mut token);
+        }
+        let s = shared.clone();
+        let h = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _| {
+            if let Some(w) = wv {
+                let mut full = BOOL(0);
+                w.ContainsFullScreenElement(&mut full)?;
+                s.note(Note::App(WebEvent::Video(tab, full.as_bool())));
+            }
+            Ok(())
+        }));
+        webview.add_ContainsFullScreenElementChanged(&h, &mut token)?;
+        if let Ok(w) = webview.cast::<ICoreWebView2_8>() {
+            let s = shared.clone();
+            let h = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |wv, _| {
+                if let Some(w) = wv { s.note(Note::Audio(tab, playing_audio(&w))); }
+                Ok(())
+            }));
+            let _ = w.add_IsDocumentPlayingAudioChanged(&h, &mut token);
         }
         // Offer to save passwords and fill in forms, like any browser.
         if let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile6>()) {
@@ -1195,7 +1348,9 @@ mod imp {
                     if done.is_some() {
                         s.downloads.borrow_mut().remove(&id);
                     }
-                    s.note(Note::App(WebEvent::Download(Download { id, file: file.to_owned(), got, total, done })));
+                    let mut p = PWSTR::null();
+                    let _ = op.Uri(&mut p);
+                    s.note(Note::App(WebEvent::Download(Download { id, url: take_pwstr(p), file: file.to_owned(), got, total, done })));
                     Ok(())
                 };
                 s.downloads.borrow_mut().insert(id, (tab, op.clone()));
@@ -1276,7 +1431,9 @@ mod imp {
                     let src = take_pwstr(src);
                     let host = display_parts(&src).0;
                     let google = src.starts_with("https://") && (host == "google.com" || host.ends_with(".google.com"));
-                    if let Some(used) = msg.strip_prefix("used:") {
+                    if let Some(bits) = msg.strip_prefix("media:").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n <= 7) {
+                        s.note(Note::Media(tab, bits));
+                    } else if let Some(used) = msg.strip_prefix("used:") {
                         let used = serde_json::from_str::<[String; 2]>(used).ok().filter(|u| u.iter().all(|t| t.len() <= 1000 && !t.contains(char::is_control)));
                         let bad_cert = src.starts_with("https://") && !secure(&s, &src);
                         if let (Some([user, password]), Some(origin), false) = (used, safe_origin(&src), bad_cert) {
@@ -1319,7 +1476,7 @@ mod imp {
                 let id = PopupId(s.next_popup.get());
                 s.next_popup.set(id.0 + 1);
                 let deferral = args.GetDeferral()?;
-                s.note(Note::Popup(id, take_pwstr(p), args, deferral));
+                s.note(Note::Popup(tab, id, take_pwstr(p), args, deferral));
             }
             Ok(())
         }));
@@ -1434,7 +1591,7 @@ mod imp {
             let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
             let ours = super::shortcut(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
             // Ctrl+E is the page's own, unless an extension has a side panel to open.
-            if let Some((mods, key)) = ours.filter(|(_, k)| *k != egui::Key::E || s.side_key.get()) {
+            if let Some((mods, key)) = ours.filter(|(_, k)| *k != egui::Key::E || s.side_key.get() || down(VK_SHIFT)) {
                 args.SetHandled(true)?;
                 s.note(Note::App(WebEvent::Key(mods, key)));
             }
@@ -1515,13 +1672,22 @@ mod imp_stub {
         pub fn layout(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool, _active: Option<(TabId, &str)>, _rect: PxRect, _side: Option<(TabId, PxRect)>, _visible: bool) {}
         pub fn ready(&self, _tab: TabId) -> bool { false }
         pub fn side_key(&self, _on: bool) {}
-        pub fn keep(&mut self, _tab: TabId) {}
+        pub fn keep(&mut self, _tab: TabId, _: TabId) {}
+        pub fn chat(&self, _: TabId) -> bool { false }
+        pub fn open_chat(&mut self, _: isize, _: TabId, _: TabId) {}
         pub fn open_side(&mut self, _parent: isize, _side: TabId, _page: TabId, _ext: &crate::extensions::Side) {}
         pub fn events(&mut self) -> Vec<WebEvent> {
             Vec::new()
         }
         pub fn back(&mut self, _tab: TabId) {}
         pub fn forward(&mut self, _tab: TabId) {}
+        pub fn status(&self, _: TabId) -> (u8, bool, bool) { (0, false, false) }
+        pub fn cancel_download(&self, _: u64) {}
+        pub fn script(&self, _: TabId, _: &str) {}
+        pub fn muted(&self, _: TabId) -> bool { false }
+        pub fn mute(&self, _: TabId, _: bool) {}
+        pub fn site_control(&self, _: TabId, _: &str, _: usize) -> bool { false }
+        pub fn zoom(&self, _: TabId, _: f64) {}
         pub fn reload(&mut self, _tab: TabId) {}
         pub fn find(&mut self, _tab: TabId, _text: &str) {}
         pub fn find_next(&mut self, _tab: TabId, _forward: bool) {}

@@ -56,7 +56,7 @@ pub fn open_crx(bytes: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
 }
 
 /// The fields of a protobuf message made only of byte strings, as a .crx header is.
-fn fields(mut b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+pub fn fields(mut b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     fn varint(b: &mut &[u8]) -> Option<u64> {
         let mut n = 0;
         for shift in (0..63).step_by(7) {

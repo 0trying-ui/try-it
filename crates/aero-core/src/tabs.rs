@@ -21,6 +21,7 @@ pub struct Tab {
     pub title: String,
     /// Address shown in the search bar; empty for a new tab.
     pub url: String,
+    pub pinned: bool,
 }
 
 /// What the caller should do after closing a tab.
@@ -86,8 +87,8 @@ impl TabStrip {
 
     /// Adds another window's tab at the end and activates it.
     pub fn add(&mut self, tab: Tab) {
-        self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+        self.active = if tab.pinned { self.pin_count() } else { self.len() };
+        self.tabs.insert(self.active, tab);
     }
 
     /// Another window closed with these tabs: [`Self::reopen`] brings them back here.
@@ -130,8 +131,8 @@ impl TabStrip {
     /// Opens a tab right after the active one and activates it.
     pub fn open(&mut self, title: &str, url: &str) -> TabId {
         let id = TabId::fresh();
-        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
-        self.tabs.insert(at, Tab { id, title: title.to_owned(), url: url.to_owned() });
+        let at = if self.tabs.is_empty() { 0 } else { (self.active + 1).max(self.pin_count()) };
+        self.tabs.insert(at, Tab { id, pinned: false, title: title.to_owned(), url: url.to_owned() });
         self.active = at;
         id
     }
@@ -177,6 +178,7 @@ impl TabStrip {
     pub fn reopen(&mut self) -> Option<TabId> {
         let (at, tab) = self.closed.pop()?;
         let id = self.open(&tab.title, &tab.url);
+        if tab.pinned { self.toggle_pin(id); }
         self.move_tab(id, at);
         Some(id)
     }
@@ -188,10 +190,24 @@ impl TabStrip {
         }
     }
 
+    fn pin_count(&self) -> usize {
+        self.tabs.partition_point(|tab| tab.pinned)
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId) {
+        let Some(i) = self.index_of(id) else { return };
+        let active = self.tabs[self.active].id;
+        let mut tab = self.tabs.remove(i);
+        tab.pinned = !tab.pinned;
+        self.tabs.insert(self.pin_count(), tab);
+        self.activate(active);
+    }
+
     /// Moves a tab to a new position (drag to reorder), keeping it active if it was.
     pub fn move_tab(&mut self, id: TabId, to: usize) -> bool {
         let Some(from) = self.index_of(id) else { return false };
-        let to = to.min(self.tabs.len() - 1);
+        let pins = self.pin_count();
+        let to = if from < pins { to.min(pins - 1) } else { to.clamp(pins, self.len() - 1) };
         let active_id = self.tabs[self.active].id;
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);

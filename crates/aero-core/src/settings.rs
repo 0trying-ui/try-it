@@ -1,5 +1,19 @@
 //! What you chose in Aero's settings, saved as "name=value" lines.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::System, "System"), (Self::Light, "Light"), (Self::Dark, "Dark"),
+    ];
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// How much the background picture is darkened. Light pictures get at least what their text needs.
@@ -17,6 +31,10 @@ pub struct Settings {
     pub save_logins: bool,
     /// Width of an extension's side panel.
     pub side_w: f32,
+    pub appearance: Appearance,
+    pub page_colors: bool,
+    pub animations: bool,
+    pub remember_sites: bool,
 }
 
 pub const SIDE_W: std::ops::RangeInclusive<f32> = 320.0..=800.0;
@@ -32,7 +50,7 @@ pub const MAX_DIM: f32 = 0.9;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dim: 0.55, at: 0.5, low_memory: false, search: 0, restore: true, block_ads: true, save_logins: true, side_w: 400.0 }
+        Self { dim: 0.55, at: 0.5, low_memory: false, search: 0, restore: true, block_ads: true, save_logins: true, side_w: 400.0, appearance: Appearance::System, page_colors: true, animations: true, remember_sites: true }
     }
 }
 
@@ -43,6 +61,11 @@ impl Settings {
         for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
             let number = value.trim().parse::<f32>().ok().filter(|n| n.is_finite());
             match (name.trim(), number) {
+                ("appearance", _) => s.appearance = Appearance::OPTIONS.into_iter()
+                    .find(|(_, label)| *label == value.trim()).map_or(Appearance::System, |(mode, _)| mode),
+                ("page_colors", _) => s.page_colors = value.trim() != "false",
+                ("animations", _) => s.animations = value.trim() != "false",
+                ("remember_sites", _) => s.remember_sites = value.trim() != "false",
                 ("dim", Some(n)) => s.dim = n.clamp(0.0, MAX_DIM),
                 ("at", Some(n)) => s.at = n.clamp(0.0, 1.0),
                 ("side_w", Some(n)) => s.side_w = n.clamp(*SIDE_W.start(), *SIDE_W.end()),
@@ -58,8 +81,9 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        let Self { dim, at, low_memory, search, restore, block_ads, save_logins, side_w } = self;
-        format!("dim={dim}\nat={at}\nlow_memory={low_memory}\nsearch={}\nrestore={restore}\nblock_ads={block_ads}\nsave_logins={save_logins}\nside_w={side_w}\n", SEARCH[*search].0)
+        let Self { dim, at, low_memory, search, restore, block_ads, save_logins, side_w, appearance, page_colors, animations, remember_sites } = self;
+        let appearance = Appearance::OPTIONS.into_iter().find(|(mode, _)| mode == appearance).unwrap().1;
+        format!("dim={dim}\nat={at}\nlow_memory={low_memory}\nsearch={}\nrestore={restore}\nblock_ads={block_ads}\nsave_logins={save_logins}\nside_w={side_w}\nappearance={appearance}\npage_colors={page_colors}\nanimations={animations}\nremember_sites={remember_sites}\n", SEARCH[*search].0)
     }
 }
 
@@ -69,7 +93,7 @@ mod tests {
 
     #[test]
     fn settings_come_back_and_bad_ones_are_ignored() {
-        let s = Settings { dim: 0.7, at: 0.25, low_memory: true, search: 1, restore: false, block_ads: false, save_logins: false, side_w: 512.5 };
+        let s = Settings { dim: 0.7, at: 0.25, low_memory: true, search: 1, restore: false, block_ads: false, save_logins: false, side_w: 512.5, appearance: Appearance::Light, page_colors: false, animations: false, remember_sites: false };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         assert_eq!(Settings::from_text("dim=NaN\nat=oops\nlow_memory=maybe\nsearch=Nope\nrestore=\nnew=1\njunk"), Settings::default());
         assert_eq!(Settings::from_text("dim=3\nat=9"), Settings { dim: MAX_DIM, at: 1.0, ..Settings::default() });

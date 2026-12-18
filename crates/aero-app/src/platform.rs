@@ -8,7 +8,8 @@
 #[cfg(windows)]
 pub fn style_window(frame: Option<&eframe::Frame>, hwnd: isize, page: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+        DWM_BLURBEHIND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
     use winit::platform::windows::WindowExtWindows;
@@ -27,6 +28,20 @@ pub fn style_window(frame: Option<&eframe::Frame>, hwnd: isize, page: bool) {
     };
     set(DWMWA_WINDOW_CORNER_PREFERENCE, if page { DWMWCP_ROUND } else { DWMWCP_DONOTROUND } as u32);
     set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    // Only the floating search block needs an alpha-composited window. The page draws
+    // its whole client area, including when a WebView enters or leaves fullscreen.
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+        let region = if page { std::ptr::null_mut() } else { CreateRectRgn(0, 0, -1, -1) };
+        let blur = DWM_BLURBEHIND {
+            dwFlags: if page { DWM_BB_ENABLE } else { DWM_BB_ENABLE | DWM_BB_BLURREGION },
+            fEnable: (!page).into(),
+            hRgnBlur: region,
+            fTransitionOnMaximized: 0,
+        };
+        DwmEnableBlurBehindWindow(hwnd, &blur);
+        if !region.is_null() { DeleteObject(region); }
+    }
     if window.is_none() {
         // Windows after the first are out of winit's reach, so their shadow is taken away in its stead.
         use windows_sys::Win32::UI::Shell::SetWindowSubclass;
@@ -51,6 +66,16 @@ unsafe extern "system" fn shadowless(hwnd: windows_sys::Win32::Foundation::HWND,
 #[cfg(not(windows))]
 pub fn style_window(_frame: Option<&eframe::Frame>, _hwnd: isize, _page: bool) {}
 
+#[cfg(windows)]
+pub fn animations() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let mut enabled = 1i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0); }
+    enabled != 0
+}
+#[cfg(not(windows))]
+pub fn animations() -> bool { true }
+
 /// Aero's window handle, which pages are placed inside. 0 if unavailable.
 #[cfg(windows)]
 pub fn hwnd(frame: &eframe::Frame) -> isize {
@@ -69,6 +94,15 @@ pub fn hwnd(_frame: &eframe::Frame) -> isize {
 }
 
 /// The usable part of Aero's current monitor, in egui screen coordinates.
+#[cfg(windows)]
+pub fn visible_rect([left, top, right, bottom]: [i32; 4]) -> bool {
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL}};
+    let rect = RECT { left, top, right, bottom };
+    right > left && bottom > top && unsafe { !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null() }
+}
+#[cfg(not(windows))]
+pub fn visible_rect(_: [i32; 4]) -> bool { false }
+
 #[cfg(windows)]
 pub fn work_area(hwnd: isize, pixels_per_point: f32) -> Option<eframe::egui::Rect> {
     use eframe::egui::{pos2, Rect};
@@ -139,6 +173,43 @@ pub fn is_showing(_hwnd: isize) -> bool {
 #[cfg(windows)]
 pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd as _) != 0 }
+}
+
+/// The colour along the top of `(x, y, w)` in the window, as it's shown on the screen: a panel's own
+/// page can't say, as it may show another site inside. None if something covers it or it isn't one colour.
+#[cfg(windows)]
+pub fn shown_color(hwnd: isize, x: i32, y: i32, w: i32) -> Option<[u8; 3]> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel, ReleaseDC, SelectObject, SRCCOPY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    if w < 10 {
+        return None;
+    }
+    let spots = [1, 3, 5, 7, 9].map(|i| w * i / 10);
+    unsafe {
+        let mut at = POINT { x, y: y + 3 };
+        ClientToScreen(hwnd as _, &mut at);
+        if spots.iter().any(|s| GetAncestor(WindowFromPoint(POINT { x: at.x + s, y: at.y }), GA_ROOT) as isize != hwnd) {
+            return None;
+        }
+        let screen = GetDC(std::ptr::null_mut());
+        let copy = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, 1);
+        let before = SelectObject(copy, bitmap);
+        let copied = BitBlt(copy, 0, 0, w, 1, screen, at.x, at.y, SRCCOPY) != 0;
+        let seen = spots.map(|s| GetPixel(copy, s, 0));
+        SelectObject(copy, before);
+        DeleteObject(bitmap);
+        DeleteDC(copy);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        let most = seen.into_iter().find(|c| seen.iter().filter(|o| *o == c).count() >= 4)?;
+        (copied && most != u32::MAX).then_some([most as u8, (most >> 8) as u8, (most >> 16) as u8])
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shown_color(_hwnd: isize, _x: i32, _y: i32, _w: i32) -> Option<[u8; 3]> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -214,6 +285,64 @@ pub fn window_rect(hwnd: isize) -> [i32; 4] {
 #[cfg(not(windows))]
 pub fn window_rect(_hwnd: isize) -> [i32; 4] {
     [0; 4]
+}
+
+/// Saved Windows placement, including the maximized state and the size restored by the title bar.
+#[cfg(windows)]
+pub struct Fullscreen(windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT);
+
+#[cfg(windows)]
+impl Fullscreen {
+    pub fn enter(hwnd: isize) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let hwnd = hwnd as _;
+        unsafe {
+            if GetWindowPlacement(hwnd, &mut placement) == 0
+                || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+            {
+                return None;
+            }
+            if IsZoomed(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); }
+
+            // Fill the monitor with the client area, allowing for the invisible resize frame.
+            let mut origin = POINT::default();
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            let monitor = info.rcMonitor;
+            let positioned = ClientToScreen(hwnd, &mut origin) != 0
+                && GetWindowRect(hwnd, &mut outer) != 0
+                && GetClientRect(hwnd, &mut client) != 0
+                && SetWindowPos(
+                    hwnd, std::ptr::null_mut(),
+                    monitor.left + outer.left - origin.x, monitor.top + outer.top - origin.y,
+                    monitor.right - monitor.left + outer.right - outer.left - client.right,
+                    monitor.bottom - monitor.top + outer.bottom - outer.top - client.bottom,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                ) != 0;
+            if !positioned {
+                SetWindowPlacement(hwnd, &placement);
+                return None;
+            }
+            Some(Self(placement))
+        }
+    }
+
+    pub fn restore(&self, hwnd: isize) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(hwnd as _, &self.0); }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct Fullscreen;
+
+#[cfg(not(windows))]
+impl Fullscreen {
+    pub fn enter(_: isize) -> Option<Self> { None }
+    pub fn restore(&self, _: isize) {}
 }
 
 /// Lets the held mouse carry `hwnd` along, as if by its title bar. The button was pressed in
@@ -751,3 +880,42 @@ mod tests {
         assert!(super::unlock(b"not locked by Windows").is_none());
     }
 }
+
+#[cfg(windows)]
+pub fn menu(hwnd: isize, labels: &[&str]) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return 0; }
+        for (i, label) in labels.iter().enumerate() {
+            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+            AppendMenuW(menu, if label.is_empty() { MF_GRAYED } else { MF_STRING }, i+1, wide.as_ptr());
+        }
+        let (x, y) = mouse();
+        let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, 0, hwnd as _, std::ptr::null());
+        DestroyMenu(menu);
+        result as usize
+    }
+}
+
+#[cfg(windows)]
+pub fn clipboard_text(hwnd: isize) -> Option<String> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    unsafe {
+        if OpenClipboard(hwnd as _) == 0 { return None; }
+        let handle = GetClipboardData(13);
+        let ptr = GlobalLock(handle).cast::<u16>();
+        let result = if ptr.is_null() { None } else {
+            let data = std::slice::from_raw_parts(ptr, (GlobalSize(handle) / 2).min(65536));
+            let result = data.iter().position(|c| *c == 0).map(|end| String::from_utf16_lossy(&data[..end]));
+            GlobalUnlock(handle);
+            result
+        };
+        CloseClipboard();
+        result
+    }
+}
+#[cfg(not(windows))]
+pub fn menu(_: isize, _: &[&str]) -> usize { 0 }
+#[cfg(not(windows))]
+pub fn clipboard_text(_: isize) -> Option<String> { None }

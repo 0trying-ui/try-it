@@ -6,6 +6,49 @@
   addEventListener('aero', e => post('page:' + String(e.detail).slice(0, 200)));
   if (window.top !== window) return;
 
+  // Only track streams actually returned to this document. No device names or media leave it.
+  const devices = navigator.mediaDevices;
+  if (devices) {
+    const live = new Map();
+    let previous = 0;
+    const report = () => {
+      let flags = 0;
+      for (const [track, flag] of live) {
+        if (track.readyState === 'ended') live.delete(track);
+        else flags |= flag;
+      }
+      if (previous !== flags) post('media:' + (previous = flags));
+    };
+    const watch = (track, flag) => {
+      if (live.has(track)) return;
+      live.set(track, flag);
+      track.addEventListener('ended', report, {once: true});
+      // stop() doesn't fire ended. Wrap this track only, including any clones.
+      const stop = track.stop, clone = track.clone;
+      track.stop = function () { stop.call(this); report(); };
+      track.clone = function () {
+        const copy = clone.call(this);
+        watch(copy, flag);
+        return copy;
+      };
+    };
+    for (const name of ['getUserMedia', 'getDisplayMedia']) {
+      const request = devices[name];
+      if (typeof request !== 'function') continue;
+      devices[name] = async function (...args) {
+        const stream = await request.apply(this, args);
+        for (const track of stream.getTracks())
+          watch(track, name === 'getDisplayMedia' ? 4 : track.kind === 'audio' ? 1 : 2);
+        report();
+        return stream;
+      };
+    }
+    addEventListener('aero-stop-media', () => {
+      for (const track of [...live.keys()]) track.stop();
+      report();
+    });
+  }
+
   const rgb = c => {
     const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(c || '');
     return m && (m[4] === undefined || +m[4] > 0.9) ? m.slice(1, 4).map(v => Math.round(+v)).join(',') : null;
