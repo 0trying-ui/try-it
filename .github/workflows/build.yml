@@ -54,10 +54,14 @@ jobs:
           Start-Process dist\AeroSetup.exe -ArgumentList '--quiet' -Wait
           $aero = "$env:LOCALAPPDATA\Programs\Aero\Aero.exe"
           if (-not (Test-Path $aero)) { throw 'The quiet install put no Aero.exe in place' }
-          $p = Start-Process $aero -PassThru
+          $p = Start-Process $aero -PassThru -RedirectStandardError "$env:RUNNER_TEMP\aero-err.txt"
           Start-Sleep 15
-          if ($p.HasExited) { throw "Aero closed by itself (code $($p.ExitCode))" }
-          Stop-Process -Id $p.Id -Force
+          $err = Get-Content "$env:RUNNER_TEMP\aero-err.txt" -Raw -ErrorAction SilentlyContinue
+          # This machine has no graphics card, and Aero draws its window with OpenGL: that's its only excuse.
+          if ($p.HasExited -and $err -match 'OpenGL|glutin|GL context|pixel format|NoAvailablePixelFormat') {
+            Write-Output "::warning::Aero installed, but can't open a window on a machine without graphics: $err"
+          } elseif ($p.HasExited) { throw "Aero closed by itself (code $($p.ExitCode)): $err" }
+          else { Stop-Process -Id $p.Id -Force }
           if (Test-Path "$env:LOCALAPPDATA\Aero\crash.log") { Get-Content "$env:LOCALAPPDATA\Aero\crash.log"; throw 'Aero crashed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
