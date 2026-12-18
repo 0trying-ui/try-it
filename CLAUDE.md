@@ -129,6 +129,14 @@ Linux needs `libxkbcommon-x11-0` and OpenGL. Dragging only works under a window 
 - Passwords WebView2 saved before 15 Dec 2026 can't be seen or deleted in Aero's list.
 
 ## Not done yet (agreed plan, in order)
+Designs picked on 18 Dec 2026 (pictures in `design/components/next-*.png`, made by `next-design-variants.html` and `private-variants.html`):
+- **History B:** click the empty search bar on the block and the latest pages show under it; typing narrows them. Ctrl+H too.
+- **Bookmarks C:** a slim second row of bookmarks (site icon + name) under the main row, 28 px.
+- **Zoom A:** Ctrl + / Ctrl −, remembered per site; a small "125%" inside the address pill when not 100%, click it to reset.
+- **Private window E + F:** opens as the block saying "Search privately · nothing is saved"; with a page, the row has faint diagonal stripes and a crossed-out eye with "Private" where Log in is. Ctrl+Shift+N. Black/white/grey only.
+- **Aero Lite B:** a separate app: one quiet row (tabs as plain text, address, window buttons), no extensions, passwords, Claude panel or background picture; pages in background tabs let go at once.
+- ChatGPT/Codex's Settings window (Appearance / Browsing / Privacy, light and dark look) is in; on its Browsing page the "Panel width" label and the last line are cut off at the right (`design/components/chatgpt-designs.png`), not fixed yet.
+
 1. History, bookmarks, zoom, print, devtools.
 2. Extensions: the first version is in (see above). Left: Firefox add-ons through a best-effort compatibility layer.
 3. Private windows.

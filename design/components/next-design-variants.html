@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  :root { --row: #1b1c1f; --tile: #2a2b30; --hi: #34353b; --text: #ececee; --dim: #9a9ca3; --line: #ffffff17; }
+  body { margin: 0; background: #23262b; font: 15px Inter, "Segoe UI", sans-serif; color: #fff; width: 1960px; }
+  section { height: 900px; padding: 40px; box-sizing: border-box; }
+  h1 { font-size: 34px; font-weight: 600; margin: 0 0 6px; }
+  .lead { color: #b9bdc4; font-size: 18px; margin: 0 0 26px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; }
+  h2 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+  small { display: block; color: #b9bdc4; font-size: 15px; min-height: 40px; margin-bottom: 12px; }
+  .win { position: relative; height: 560px; border-radius: 12px; overflow: hidden; background: #fff; box-shadow: 0 12px 30px #0005; }
+  .row { position: absolute; left: 0; right: 0; top: 0; height: 40px; background: var(--row); display: flex; align-items: center; gap: 8px; padding: 0 10px; box-sizing: border-box; font-size: 12.5px; color: var(--dim); }
+  .login { white-space: nowrap; background: #fff; color: #111; border-radius: 13px; padding: 4px 10px; font-weight: 600; }
+  .tab { background: transparent; border-radius: 9px; padding: 6px 10px; width: 92px; white-space: nowrap; overflow: hidden; }
+  .tab.on { background: var(--hi); color: var(--text); }
+  .pill { margin-left: auto; background: var(--tile); color: var(--text); border-radius: 12px; height: 28px; width: 190px; display: flex; align-items: center; justify-content: center; gap: 6px; }
+  .ic { width: 20px; text-align: center; color: #c6c8cd; }
+  .page { position: absolute; left: 0; right: 0; top: 40px; bottom: 0; background: #fff url(page.png) 0 -70px / 100% auto no-repeat; }
+  .panel { position: absolute; right: 10px; top: 48px; width: 290px; background: var(--row); border: 1px solid var(--line); border-radius: 12px; padding: 16px; box-sizing: border-box; color: var(--text); box-shadow: 0 10px 30px #0006; }
+  .panel b { font-size: 15px; }
+  .field { background: var(--tile); border-radius: 8px; padding: 8px 10px; color: var(--dim); margin: 10px 0; font-size: 13px; }
+  .day { color: var(--dim); font-size: 12px; margin: 12px 0 4px; }
+  .item { display: flex; gap: 8px; align-items: center; padding: 6px 4px; font-size: 13px; border-radius: 7px; }
+  .item i { width: 16px; height: 16px; border-radius: 4px; background: #4a4c53; font: 600 9px/16px Inter; text-align: center; color: #fff; font-style: normal; flex: none; }
+  .item span { color: var(--dim); margin-left: auto; font-size: 12px; }
+  .desk { position: absolute; inset: 0; background: linear-gradient(135deg, #5f7f9d, #31465c 60%, #26384b); }
+  .block { position: absolute; left: 50%; top: 40px; transform: translateX(-50%); width: 520px; background: var(--row); border-radius: 16px; border: 1px solid var(--line); box-shadow: 0 16px 40px #0007; overflow: hidden; }
+  .bar { height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 16px; color: var(--dim); font-size: 15px; border-bottom: 1px solid var(--line); }
+  .strip { height: 44px; display: flex; align-items: center; gap: 6px; padding: 0 8px; font-size: 12.5px; color: var(--dim); }
+</style>
+<script>
+  const row = (extra = '', pill = '<span>🔒</span>en.wikipedia.org', right = '<span class=ic>⚷</span><span class=ic>⧉</span><span class=ic>☰</span>') =>
+    `<div class=row><span class=login>Log in</span><span class="tab on">Cat - Wikipedia</span><span class=tab>Weather</span><span style="color:#888">+</span><span class=pill>${pill}</span>${extra}${right}<span class=ic>−</span><span class=ic>□</span><span class=ic>×</span></div>`;
+  const items = (list) => list.map(([l, t, s]) => `<div class=item><i>${l}</i>${t}<span>${s}</span></div>`).join('');
+  const hist = items([['W', 'Cat - Wikipedia', '14:02'], ['G', 'GitHub · 0trying-ui/try-it', '13:40'], ['Y', 'YouTube', '12:15']]);
+  const hist2 = items([['H', 'Hacker News', 'Tue'], ['R', 'Recipe: miso ramen', 'Tue']]);
+  const block = (inner, tabs = true) => `<div class=desk></div><div class=block><div class=bar><span class=login style="font-size:13px">Log in</span>${inner}</div>${tabs ? '<div class=strip><span class="tab on">New Tab</span><span class=tab>Cat - Wikipedia</span><span class=tab>Weather</span></div>' : ''}</div>`;
+  const sheets = [
+    ['History', 'Where you find a page you saw before. Ctrl+H opens it in every version.', [
+      ['A · Clock in the row', 'A clock icon beside the key opens a small list, like passwords: find, by day, click to open.',
+        row('', undefined, '<span class=ic style="color:#fff">🕘</span><span class=ic>⚷</span><span class=ic>⧉</span><span class=ic>☰</span>') + `<div class=page></div><div class=panel><b>History</b><div class=field>Find a page</div><div class=day>Today</div>${hist}<div class=day>Tuesday</div>${hist2}<div class=day style="margin-top:14px">Clear history…</div></div>`],
+      ['B · In the search bar', 'Click the empty search bar on the block, and the last pages show under it. Typing narrows them.',
+        block('<span style="color:#ececee">|</span><span>Search Google or type a URL</span>', false) + `<div class="block" style="top:100px;border-top:0;border-radius:0 0 16px 16px;padding:8px 12px">${hist}${hist2}</div>`],
+      ['C · A page of its own', 'History opens as a tab, with room for a long list and a search on top. Nothing new in the row.',
+        row('', 'aero://history', undefined) + `<div class=page style="background:#f6f6f7;padding:26px 60px;color:#222"><div style="font:600 24px Inter">History</div><div class=field style="background:#e9e9ec;width:300px;color:#777">Find a page</div><div class=day>Today</div><div style="color:#222">${hist.replaceAll('<i>', '<i style="background:#bbb">')}</div><div class=day>Tuesday</div><div style="color:#222">${hist2.replaceAll('<i>', '<i style="background:#bbb">')}</div></div>`],
+    ]],
+    ['Bookmarks', 'Keeping a page to come back to.', [
+      ['A · Star and a list', 'A star in the address box keeps the page. A bookmark icon in the row opens the list, like history.',
+        row('', '<span>🔒</span>en.wikipedia.org<span style="margin-left:8px;color:#fff">★</span>', '<span class=ic style="color:#fff">🔖</span><span class=ic>⚷</span><span class=ic>☰</span>') + `<div class=page></div><div class=panel><b>Bookmarks</b><div class=field>Find a bookmark</div>${items([['W', 'Cat - Wikipedia', ''], ['G', 'GitHub', ''], ['N', 'Notion', ''], ['Y', 'YouTube', '']])}</div>`],
+      ['B · Tiles on the block', 'Bookmarks are small site tiles under the search bar, where an empty block has room. One click opens them.',
+        block('<span>Search Google or type a URL</span>') + `<div style="position:absolute;left:50%;top:150px;transform:translateX(-50%);display:flex;gap:18px">${['W Wikipedia', 'G GitHub', 'N Notion', 'Y YouTube'].map(t => `<div style="width:84px;text-align:center;font-size:12px;color:#e6e7ea"><div style="width:48px;height:48px;margin:0 auto 6px;border-radius:12px;background:#1b1c1fdd;border:1px solid #ffffff20;font:600 18px/48px Inter">${t[0]}</div>${t.slice(2)}</div>`).join('')}</div>`],
+      ['C · A thin second row', 'A slim row of bookmarks under the main row, like Chrome. Always there; costs 28 px of the page.',
+        row() + `<div style="position:absolute;top:40px;left:0;right:0;height:28px;background:#232428;display:flex;gap:16px;align-items:center;padding:0 14px;font-size:12px;color:#c7c9ce">${items([['W', 'Wikipedia', ''], ['G', 'GitHub', ''], ['N', 'Notion', ''], ['Y', 'YouTube', '']]).replaceAll('class=item', 'class=item style="padding:0"')}</div><div class=page style="top:68px"></div>`],
+    ]],
+    ['Private window', 'Nothing is saved: no history, cookies or tabs. Ctrl+Shift+N. It has to look different, so you always know.', [
+      ['A · A word in the row', 'The row stays as it is, with a quiet "Private" label where the log-in button is.',
+        row().replace('<span class=login>Log in</span>', '<span style="border:1px solid #ffffff40;color:#fff;border-radius:13px;padding:3px 10px">Private</span>') + '<div class=page></div>'],
+      ['B · Inverted', 'The row turns light, the opposite of your usual windows: different at a glance.',
+        row().replace('class=row', 'class=row style="background:#e9e9ec;color:#555"').replace('class=login', 'class=login style="background:#111;color:#fff"').replaceAll('class="tab on"', 'class="tab on" style="background:#d6d6db;color:#111"').replace('class=pill', 'class=pill style="background:#fff;color:#111"') + '<div class=page></div>'],
+      ['C · A mask and a frame', 'A small mask icon, and a thin white frame round the whole window.',
+        row().replace('<span class=login>Log in</span>', '<span style="font-size:18px">🎭</span>') + '<div class=page></div><div style="position:absolute;inset:0;border:2px solid #fff;border-radius:12px;pointer-events:none"></div>'],
+    ]],
+    ['Zoom', 'Ctrl + and Ctrl −, remembered per site. Only shows when a page isn\'t at 100%.', [
+      ['A · In the address box', 'A small "125%" inside the address box. Click it to go back to 100%.',
+        row('', '<span>🔒</span>en.wikipedia.org<span style="margin-left:8px;background:#3d3e45;border-radius:7px;padding:1px 6px;font-size:11px">125%</span>') + '<div class=page style="background-size:125% auto"></div>'],
+      ['B · Shows, then fades', 'For a moment after each change, a small "125%" floats in the middle of the page, then fades.',
+        row() + '<div class=page style="background-size:125% auto"></div><div style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#1b1c1fe6;color:#fff;border-radius:14px;padding:12px 22px;font:600 22px Inter">125%</div>'],
+      ['C · Controls when clicked', 'Click the address box: beside the address, − 125% + appear, to change it with the mouse too.',
+        row('', '<span style="color:#fff">en.wikipedia.org/wiki/Cat</span>').replace('width: 190px', '') + '<div class=page style="background-size:125% auto"></div><div class=panel style="width:200px;right:180px;display:flex;justify-content:space-between;align-items:center;padding:10px 14px"><span style="font-size:18px">−</span><b>125%</b><span style="font-size:18px">+</span><span style="color:#9a9ca3;font-size:12px">Reset</span></div>'],
+    ]],
+    ['Aero Lite', 'A second, separate app with only what\'s needed, for the least memory. Same engine, so pages cost the same; Lite saves by keeping only the page you look at.', [
+      ['A · Search-style', 'One field and the page, nothing else. No tab strip: Ctrl+Tab switches. No extensions, no passwords, no Claude.',
+        '<div class=row style="justify-content:center"><span class=pill style="margin:0;width:340px"><span>🔒</span>en.wikipedia.org</span><span class=ic style="position:absolute;right:10px">×</span></div><div class=page></div>'],
+      ['B · One quiet row', 'Today\'s row, minus everything optional: tabs as plain text, the address, the window buttons.',
+        '<div class=row><span class="tab on" style="width:auto">Cat - Wikipedia</span><span class=tab style="width:auto">Weather</span><span class=pill style="width:220px">en.wikipedia.org</span><span class=ic>−</span><span class=ic>□</span><span class=ic>×</span></div><div class=page></div>'],
+      ['C · One page at a time', 'No tabs at all. Opening a page replaces the last one; back goes back. The least memory possible.',
+        '<div class=row><span class=ic>‹</span><span class=pill style="margin:0 auto;width:420px"><span>🔒</span>en.wikipedia.org</span><span class=ic>−</span><span class=ic>×</span></div><div class=page></div>'],
+    ]],
+  ];
+  document.write(sheets.map(([title, lead, vs]) => `<section><h1>${title}</h1><p class=lead>${lead}</p><div class=grid>${vs.map(([n, d, html]) => `<div><h2>${n}</h2><small>${d}</small><div class=win>${html}</div></div>`).join('')}</div></section>`).join(''));
+</script>
