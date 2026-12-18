@@ -3,6 +3,8 @@ name: Build
 on:
   push:
     branches: [main]
+    # A tag like v0.2.0 also makes a release with the installer to download.
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -39,10 +41,54 @@ jobs:
       # The same file twice: Aero.exe runs as is; AeroSetup.exe (by its name) installs Aero.
       - name: Rename
         shell: bash
-        run: mkdir dist && cp target/release/aero-app.exe dist/Aero.exe && cp target/release/aero-app.exe dist/AeroSetup.exe
+        run: |
+          mkdir dist && cp target/release/aero-app.exe dist/Aero.exe && cp target/release/aero-app.exe dist/AeroSetup.exe
+          # Aero checks a downloaded update against this before installing it (update.rs).
+          cd dist && sha256sum AeroSetup.exe > AeroSetup.exe.sha256
+      # Installs quietly, as an update does, into this machine's empty user folders, then starts it.
+      - name: Install and start
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local"; $env:APPDATA = "$env:RUNNER_TEMP\roaming"
+          New-Item -ItemType Directory $env:LOCALAPPDATA, $env:APPDATA -Force | Out-Null
+          Start-Process dist\AeroSetup.exe -ArgumentList '--quiet' -Wait
+          $aero = "$env:LOCALAPPDATA\Programs\Aero\Aero.exe"
+          if (-not (Test-Path $aero)) { throw 'The quiet install put no Aero.exe in place' }
+          $p = Start-Process $aero -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "Aero closed by itself (code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          if (Test-Path "$env:LOCALAPPDATA\Aero\crash.log") { Get-Content "$env:LOCALAPPDATA\Aero\crash.log"; throw 'Aero crashed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Aero-windows-x64
           path: |
             dist/Aero.exe
             dist/AeroSetup.exe
+            dist/AeroSetup.exe.sha256
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The tag and the version inside Aero must agree, or Aero would keep offering itself as an update.
+      - name: Tag matches the version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME, but Cargo.toml says $v"; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Aero-windows-x64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/AeroSetup.exe dist/AeroSetup.exe.sha256
+          --title "Aero $GITHUB_REF_NAME" --generate-notes
+          --notes "Download **AeroSetup.exe** and open it. Windows may warn about an unknown publisher: click More info, then Run anyway. Aero installs for you only, needs no admin rights, and updates itself from then on."

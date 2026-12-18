@@ -21,7 +21,12 @@ pub fn run_if_asked() -> Option<i32> {
     if args.iter().any(|a| a == "--uninstall") {
         Some(uninstall())
     } else if args.iter().any(|a| a == "--install") || setup_name {
-        Some(install(&exe))
+        // An update (see update.rs) waits for the old Aero to close, then installs without a word.
+        let after = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok());
+        if let Some(pid) = after {
+            wait_for(pid);
+        }
+        Some(install(&exe, args.iter().any(|a| a == "--quiet")))
     } else {
         None
     }
@@ -53,9 +58,27 @@ fn refresh_icons() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
-fn install(from: &Path) -> i32 {
+/// Until that program has closed, at most a minute.
+fn wait_for(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            WaitForSingleObject(process, 60_000);
+            CloseHandle(process);
+        }
+    }
+}
+
+fn install(from: &Path, quiet: bool) -> i32 {
+    let say = |title: &str, text: &str| {
+        if !quiet {
+            message(title, text);
+        }
+    };
     let (Some(dir), Some(lnk)) = (install_dir(), shortcut_path()) else {
-        message("Aero couldn't be installed", "Windows didn't say where your user folders are.");
+        say("Aero couldn't be installed", "Windows didn't say where your user folders are.");
         return 1;
     };
     let to = dir.join("Aero.exe");
@@ -72,13 +95,14 @@ fn install(from: &Path) -> i32 {
         register(&to, &dir).map_err(|e| format!("Couldn't add Aero to Windows' list of apps (error {e})."))
     };
     match steps() {
+        Ok(()) if quiet => 0,
         Ok(()) => {
             info("Aero is installed", "You'll find Aero on your desktop and in the Start menu.\n\nTo remove it later: Settings > Apps > Installed apps > Aero.");
             let _ = Command::new(&to).spawn();
             0
         }
         Err(e) => {
-            message("Aero couldn't be installed", &e);
+            say("Aero couldn't be installed", &e);
             1
         }
     }

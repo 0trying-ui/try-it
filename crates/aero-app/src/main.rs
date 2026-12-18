@@ -9,6 +9,8 @@ mod install;
 mod pages;
 mod platform;
 mod theme;
+#[cfg(windows)]
+mod update;
 mod web;
 
 use aero_core::address;
@@ -284,6 +286,10 @@ impl Aero {
             if let Some(png) = icon_file(&tab.url).and_then(|f| std::fs::read(f).ok()) {
                 pages.entry(tab.id).or_default().icon = icon_texture(&cc.egui_ctx, &png);
             }
+        }
+        #[cfg(windows)]
+        if !demo {
+            update::check_in_background();
         }
         let mut web = Web::new(&cc.egui_ctx, settings.low_memory);
         web.set_blocking(settings.block_ads);
@@ -1861,6 +1867,8 @@ impl eframe::App for Aero {
         self.close_settings();
         self.save_session();
         let_go();
+        #[cfg(windows)]
+        update::install_on_exit();
     }
 
     /// Fully transparent: only the floating block (or the page window) is visible.
