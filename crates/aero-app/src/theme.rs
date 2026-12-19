@@ -38,6 +38,10 @@ pub const MIN_TAB_W: f32 = 110.0; // narrower than this and the tab strip scroll
 pub const RADIUS: u8 = 16;
 pub const ROW_H: f32 = 40.0; // the one row above an open page (thin, like Helium's compact layout)
 pub const PILL_W: f32 = 300.0;
+/// The slim row of bookmarks under the page's row (shown once there is one).
+pub const BOOKMARKS_H: f32 = 28.0;
+/// The draggable gap between the page and the side panel.
+pub const SIDE_EDGE: f32 = 6.0;
 /// The page window can't be made smaller than this: everything in the row still fits.
 pub const PAGE_MIN: [f32; 2] = [716.0, 320.0];
 pub const EDGE: f32 = 7.0; // how far in from the page window's edge the mouse can grab it to resize
@@ -56,6 +60,9 @@ pub const SEMIBOLD: &str = "inter-semibold";
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))

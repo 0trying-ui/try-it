@@ -40,6 +40,11 @@ fn shortcut_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs\Aero.lnk"))
 }
 
+/// Aero Lite's shortcut from earlier versions, when it was Aero started with `--lite`.
+fn lite_shortcut_path() -> Option<PathBuf> {
+    shortcut_path().map(|p| p.with_file_name("Aero Lite.lnk"))
+}
+
 /// Asked from Windows, as OneDrive often moves the desktop.
 fn desktop_path() -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
@@ -88,9 +93,10 @@ fn install(from: &Path, quiet: bool) -> i32 {
         if !same {
             fs::copy(from, &to).map_err(|e| format!("Couldn't copy Aero into {} ({e}).\n\nIf Aero is open, close it and try again.", dir.display()))?;
         }
-        shortcut(&to, &lnk).map_err(|e| format!("Couldn't add Aero to the Start menu: {}", e.message()))?;
-        // Aero works without it, so a desktop that can't be written to doesn't stop the install.
-        let _ = desktop_path().map(|d| shortcut(&to, &d));
+        shortcut(&to, &lnk, "").map_err(|e| format!("Couldn't add Aero to the Start menu: {}", e.message()))?;
+        // Aero works without these, so a desktop that can't be written to doesn't stop the install.
+        let _ = desktop_path().map(|d| shortcut(&to, &d, ""));
+        let _ = lite_shortcut_path().map(fs::remove_file); // Lite is its own app now
         refresh_icons();
         register(&to, &dir).map_err(|e| format!("Couldn't add Aero to Windows' list of apps (error {e})."))
     };
@@ -124,7 +130,7 @@ fn uninstall() -> i32 {
             None => return 0,
         }
     };
-    for lnk in [shortcut_path(), desktop_path()].into_iter().flatten() {
+    for lnk in [shortcut_path(), desktop_path(), lite_shortcut_path()].into_iter().flatten() {
         let _ = fs::remove_file(lnk);
     }
     unsafe {
@@ -132,6 +138,9 @@ fn uninstall() -> i32 {
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr());
     }
     let data = crate::web::data_dir();
+    if wipe {
+        let _ = remove_folder(&data.with_file_name("Aero Lite"));
+    }
     if wipe && !remove_folder(&data) {
         message("Aero was removed, but some data is left", &format!("Some of your browsing data couldn't be deleted. You can delete this folder yourself:\n\n{}", data.display()));
     } else {
@@ -173,8 +182,8 @@ fn a_folder_in_use_is_removed_once_let_go_of() {
     assert!(remove_folder(&dir) && !dir.exists());
 }
 
-/// A shortcut to Aero, for the Start menu or the desktop.
-fn shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
+/// A shortcut to Aero, for the Start menu or the desktop, started with `args`.
+fn shortcut(target: &Path, lnk: &Path, args: &str) -> windows::core::Result<()> {
     use windows::core::{w, Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -185,7 +194,8 @@ fn shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
         if let Some(dir) = target.parent() {
             link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
         }
-        link.SetDescription(w!("A light, fast web browser"))?;
+        link.SetArguments(&HSTRING::from(args))?;
+        link.SetDescription(if args.is_empty() { w!("A light, fast web browser") } else { w!("Aero with only what's needed, for the least memory") })?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(lnk.as_os_str()), true)
     }
 }

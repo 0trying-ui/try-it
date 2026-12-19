@@ -28,14 +28,26 @@ pub fn style_window(frame: Option<&eframe::Frame>, hwnd: isize, page: bool) {
     };
     set(DWMWA_WINDOW_CORNER_PREFERENCE, if page { DWMWCP_ROUND } else { DWMWCP_DONOTROUND } as u32);
     set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
-    // Only the floating search block needs an alpha-composited window. The page draws
-    // its whole client area, including when a WebView enters or leaves fullscreen.
+    // The page window's row is frosted glass: Windows' own Mica shows through it (Windows 11
+    // 22H2 and later; elsewhere the call fails and the row stays solid).
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    let backdrop = |kind: u32| unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&kind as *const u32).cast(), size_of::<u32>() as u32) >= 0
+    };
+    let glass = page && backdrop(2); // Mica
+    if !page {
+        backdrop(1); // none: the block's corners stay clear
+    }
+    GLASS.store(glass, std::sync::atomic::Ordering::Relaxed);
+    // Only the block, and the page window when it has glass, need an alpha-composited window.
+    // Otherwise the page draws its whole client area, also when a WebView goes fullscreen.
+    let opaque = page && !glass;
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
-        let region = if page { std::ptr::null_mut() } else { CreateRectRgn(0, 0, -1, -1) };
+        let region = if opaque { std::ptr::null_mut() } else { CreateRectRgn(0, 0, -1, -1) };
         let blur = DWM_BLURBEHIND {
-            dwFlags: if page { DWM_BB_ENABLE } else { DWM_BB_ENABLE | DWM_BB_BLURREGION },
-            fEnable: (!page).into(),
+            dwFlags: if opaque { DWM_BB_ENABLE } else { DWM_BB_ENABLE | DWM_BB_BLURREGION },
+            fEnable: (!opaque).into(),
             hRgnBlur: region,
             fTransitionOnMaximized: 0,
         };
@@ -61,6 +73,28 @@ unsafe extern "system" fn shadowless(hwnd: windows_sys::Win32::Foundation::HWND,
         return 0; // all of it is the window's inside
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+/// Dark or light glass, to match the row's colour; only tells Windows when it changes.
+#[cfg(windows)]
+pub fn glass_tone(hwnd: isize, dark: bool) {
+    thread_local!(static TONE: std::cell::RefCell<std::collections::HashMap<isize, bool>> = Default::default());
+    if !glass() || TONE.with_borrow(|t| t.get(&hwnd) == Some(&dark)) {
+        return;
+    }
+    TONE.with_borrow_mut(|t| t.insert(hwnd, dark));
+    let value = dark as u32;
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd as _, 20, (&value as *const u32).cast(), 4);
+    }
+}
+#[cfg(not(windows))]
+pub fn glass_tone(_hwnd: isize, _dark: bool) {}
+
+/// Whether the page window's row is glass (set by `style_window`).
+pub static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn glass() -> bool {
+    GLASS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(not(windows))]
@@ -919,3 +953,16 @@ pub fn clipboard_text(hwnd: isize) -> Option<String> {
 pub fn menu(_: isize, _: &[&str]) -> usize { 0 }
 #[cfg(not(windows))]
 pub fn clipboard_text(_: isize) -> Option<String> { None }
+
+/// Now, in seconds since 1970 as the clock on the wall reads, for history's "14:02".
+#[cfg(windows)]
+pub fn local_now() -> u64 {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    aero_core::history::seconds(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(not(windows))]
+pub fn local_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}

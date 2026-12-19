@@ -296,10 +296,18 @@ fn own_page(manifest: &Value) -> String {
     places.iter().find_map(|p| manifest.pointer(p)?.as_str()).unwrap_or_default().trim_start_matches('/').to_owned()
 }
 
+/// Whether the extension can reach (nearly) every site, or the whole browser, so the question
+/// before adding it says so. Access it may ask for later counts too.
 fn every_site(manifest: &Value) -> bool {
     let scripts = manifest["content_scripts"].as_array().into_iter().flatten().map(|s| &s["matches"]);
-    let lists = [&manifest["permissions"], &manifest["host_permissions"]].into_iter().chain(scripts);
-    lists.filter_map(Value::as_array).flatten().filter_map(Value::as_str).any(|p| p == "<all_urls>" || p.contains("://*/"))
+    let lists = [&manifest["permissions"], &manifest["host_permissions"], &manifest["optional_permissions"], &manifest["optional_host_permissions"]];
+    let broad = |p: &str| {
+        let host = p.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or_default());
+        // "*", or a wildcard over a whole ending such as "*.com", is every site; so is your files.
+        p == "<all_urls>" || p == "debugger" || p == "proxy" || p.starts_with("file://")
+            || host.is_some_and(|h| h == "*" || h.strip_prefix("*.").is_some_and(|end| !end.contains('.')))
+    };
+    lists.into_iter().chain(scripts).filter_map(Value::as_array).flatten().filter_map(Value::as_str).any(broad)
 }
 
 #[cfg(all(test, windows))]
@@ -385,5 +393,10 @@ mod tests {
         assert!(every_site(&m(r#"{"content_scripts":[{"matches":["https://*/*"]}]}"#)));
         assert!(every_site(&m(r#"{"permissions":["tabs","<all_urls>"]}"#)));
         assert!(!every_site(&m(r#"{"permissions":["storage"],"host_permissions":["https://*.example.com/*"]}"#)));
+        assert!(every_site(&m(r#"{"host_permissions":["*://*.com/*","*://*.org/*"]}"#)));
+        assert!(every_site(&m(r#"{"content_scripts":[{"matches":["file:///*"]}]}"#)));
+        assert!(every_site(&m(r#"{"optional_host_permissions":["*://*/*"]}"#)));
+        assert!(every_site(&m(r#"{"permissions":["debugger"]}"#)));
+        assert!(!every_site(&m(r#"{"host_permissions":["https://*.co.uk/*","https://example.org/*"]}"#)));
     }
 }

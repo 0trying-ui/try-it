@@ -5,6 +5,7 @@
 
 use crate::theme as t;
 use aero_core::address::{display_parts, keep_end};
+use aero_core::bookmarks::Bookmark;
 use aero_core::extensions::Extension;
 use aero_core::logins::Login;
 use aero_core::settings::{Appearance, Settings, MAX_DIM, SEARCH, SIDE_W};
@@ -19,6 +20,114 @@ use eframe::egui::{
 thread_local! {
     /// Which of Aero's windows is being drawn. egui keeps one memory for all of them.
     pub static WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A change of theme spreading out from where you picked it, while it plays.
+    static REVEAL: std::cell::RefCell<Option<Reveal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The new theme spreads out in a circle from the button you pressed, over each of Aero's windows:
+/// every window is pictured in the old colours, the theme changes, and the old picture is laid
+/// on top with a hole that grows until it's gone.
+struct Reveal {
+    to: egui::ThemePreference,
+    /// Where it starts, on the screen.
+    from: Pos2,
+    asked: Vec<egui::ViewportId>,
+    /// The pictures, as they arrive from the graphics card.
+    got: std::sync::Arc<std::sync::Mutex<HashMap<egui::ViewportId, std::sync::Arc<egui::ColorImage>>>>,
+    shots: HashMap<egui::ViewportId, egui::TextureHandle>,
+    since: f64,
+    /// When the theme changed and the hole began to grow.
+    started: Option<f64>,
+}
+
+const REVEAL_SECS: f64 = 0.55;
+
+/// egui's theme for one of Aero's appearance choices.
+pub fn theme_preference(appearance: Appearance) -> egui::ThemePreference {
+    match appearance {
+        Appearance::System => egui::ThemePreference::System,
+        Appearance::Light => egui::ThemePreference::Light,
+        Appearance::Dark => egui::ThemePreference::Dark,
+    }
+}
+
+/// Starts the change to `to` from `from` (on the screen). Returns false when nothing would show
+/// change, so the theme is to be set at once.
+fn start_reveal(ctx: &egui::Context, to: egui::ThemePreference, from: Pos2) -> bool {
+    let now = match to {
+        egui::ThemePreference::Light => egui::Theme::Light,
+        egui::ThemePreference::Dark => egui::Theme::Dark,
+        egui::ThemePreference::System => ctx.system_theme().unwrap_or(ctx.theme()),
+    };
+    if now == ctx.theme() {
+        return false;
+    }
+    let since = ctx.input(|i| i.time);
+    REVEAL.with_borrow_mut(|r| *r = Some(Reveal { to, from, asked: Vec::new(), got: Default::default(), shots: HashMap::new(), since, started: None }));
+    ctx.request_repaint();
+    true
+}
+
+/// Plays the change of theme in this window; called at the end of drawing each window.
+pub fn reveal(ctx: &egui::Context) {
+    let done = REVEAL.with_borrow_mut(|r| {
+        let Some(r) = r.as_mut() else { return false };
+        let here = ctx.viewport_id();
+        let now = ctx.input(|i| i.time);
+        ctx.request_repaint();
+        let Some(started) = r.started else {
+            // First the old picture of every window, then the theme.
+            if !r.asked.contains(&here) {
+                r.asked.push(here);
+                let got = r.got.clone();
+                ctx.request_screenshot(move |image| {
+                    got.lock().unwrap().insert(here, image);
+                });
+            }
+            if let Some(image) = r.got.lock().unwrap().remove(&here) {
+                r.shots.insert(here, ctx.load_texture("theme-reveal", (*image).clone(), egui::TextureOptions::LINEAR));
+            }
+            // Every window has had a frame to ask by now; a picture that never comes isn't waited for long.
+            let all = r.asked.iter().all(|v| r.shots.contains_key(v));
+            if (all && now - r.since > 0.05) || now - r.since > 0.4 {
+                ctx.set_theme(r.to);
+                r.started = Some(now);
+            }
+            return false;
+        };
+        let k = ((now - started) / REVEAL_SECS) as f32;
+        if k >= 1.0 {
+            return true;
+        }
+        let Some(shot) = r.shots.get(&here) else { return false };
+        let area = ctx.content_rect();
+        let window = ctx.input(|i| i.viewport().inner_rect).unwrap_or(area);
+        let centre = r.from - window.min.to_vec2();
+        let far = [area.left_top(), area.right_top(), area.left_bottom(), area.right_bottom()]
+            .into_iter().map(|c| c.distance(centre)).fold(0.0, f32::max);
+        // The old picture as a ring around a hole of radius `inner`, reaching past the window's corners.
+        let inner = far * ease_in_out(k);
+        let outer = far + inner + 4.0;
+        let mut mesh = egui::Mesh::with_texture(shot.id());
+        let uv = |p: Pos2| Pos2::new((p.x - area.left()) / area.width(), (p.y - area.top()) / area.height());
+        const N: u32 = 96;
+        for i in 0..=N {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            let d = Vec2::new(a.cos(), a.sin());
+            for p in [centre + d * inner, centre + d * outer] {
+                mesh.vertices.push(egui::epaint::Vertex { pos: p, uv: uv(p), color: Color32::WHITE });
+            }
+            if i < N {
+                let j = i * 2;
+                mesh.indices.extend([j, j + 1, j + 2, j + 1, j + 3, j + 2]);
+            }
+        }
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, uid("theme-reveal"))).add(mesh);
+        false
+    });
+    if done {
+        REVEAL.with_borrow_mut(|r| *r = None);
+    }
 }
 
 /// An id for this part of this window.
@@ -55,6 +164,8 @@ pub enum Action {
     Login,
     FocusAddress,
     AddressMenu,
+    /// Right-click on the side panel button: ChatGPT or Claude.
+    PanelMenu,
     Chat,
     Bookmark,
     Bookmarks,
@@ -78,6 +189,16 @@ pub enum Action {
     Downloads,
     /// Turn the ad blocker off for this site, or back on.
     ToggleBlocking,
+    /// Ctrl + (1), Ctrl − (-1), or back to 100% (0).
+    Zoom(i8),
+    /// Open this page here, or (true) in a new tab behind this one.
+    OpenUrl(String, bool),
+    /// A bookmark in the row was right-clicked.
+    BookmarkMenu(usize),
+    /// The search bar was clicked: show the pages opened last.
+    Suggest,
+    /// Ctrl+Shift+N.
+    NewPrivateWindow,
 }
 
 /// What the download ring shows.
@@ -133,6 +254,64 @@ pub struct ChromeState<'a> {
     pub icons: HashMap<TabId, (egui::TextureId, f32)>,
     /// An extension with a side panel: its name and picture, and whether the panel is open here.
     pub side: Option<(&'a str, Option<egui::TextureId>, bool)>,
+    /// The page's zoom in percent, and how fresh its last change is (1 = just now, fading to 0).
+    pub zoom: (u32, f32),
+    /// Whether the page is bookmarked; `None` when it can't be (no web page).
+    pub bookmarked: Option<bool>,
+    /// The row of bookmarks under the page's row, its height now (it slides open), and their icons.
+    pub bookmarks: &'a [Bookmark],
+    pub bookmarks_h: f32,
+    pub bookmark_icons: Vec<Option<egui::TextureId>>,
+    /// A private window: nothing it shows is kept.
+    pub private: bool,
+}
+
+/// What the search bar says while empty.
+fn hint(st: &ChromeState<'_>) -> String {
+    if st.private { "Search privately · history isn't saved".into() } else { format!("Search {} or type a URL", st.search) }
+}
+
+/// Faint diagonal stripes, like tape: the row of a private window.
+fn stripes(ui: &Ui, r: Rect, ink: Color32) {
+    let p = ui.painter_at(r);
+    let s = Stroke::new(7.0, ink.gamma_multiply(0.05));
+    let mut x = r.left() - r.height();
+    while x < r.right() {
+        p.line_segment([Pos2::new(x, r.bottom()), Pos2::new(x + r.height(), r.top())], s);
+        x += 18.0;
+    }
+}
+
+/// An eye, crossed out: private.
+fn private_eye(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.4, color);
+    let lid = |sign: f32| (0..=16).map(|i| {
+        let a = std::f32::consts::PI * i as f32 / 16.0;
+        c + Vec2::new(-7.0 * a.cos(), sign * 4.6 * a.sin())
+    }).collect::<Vec<_>>();
+    p.add(egui::Shape::line(lid(-1.0), s));
+    p.add(egui::Shape::line(lid(1.0), s));
+    p.circle_stroke(c, 2.1, s);
+    p.line_segment([c + Vec2::new(-6.5, -6.0), c + Vec2::new(6.5, 6.0)], s);
+}
+
+/// A five-pointed star, filled or drawn in outline.
+fn star(p: &egui::Painter, c: Pos2, radius: f32, fill: Option<Color32>, s: Stroke) {
+    let pts: Vec<Pos2> = (0..10).map(|i| {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        c + Vec2::angled(a) * if i % 2 == 0 { radius } else { radius * 0.45 }
+    }).collect();
+    match fill {
+        // A concave shape, so filled as a fan of triangles from the middle.
+        Some(f) => {
+            let mut m = egui::Mesh::default();
+            m.colored_vertex(c, f);
+            for p in &pts { m.colored_vertex(*p, f); }
+            for i in 0..10u32 { m.add_triangle(0, 1 + i, 1 + (i + 1) % 10); }
+            p.add(m);
+        }
+        None => { p.add(egui::Shape::closed_line(pts, s)); }
+    }
 }
 
 /// Your own picture behind the block, and how to show it (see [`Settings`]).
@@ -201,7 +380,8 @@ fn block_geo(ui: &Ui, area: Rect, st: &ChromeState<'_>) -> BlockGeo {
     let settings = marks[0] - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let extensions = settings - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
     let passwords = extensions - Vec2::new(t::BTN_D + t::BTN_GAP, 0.0);
-    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(passwords.x - 20.0, bar.bottom()));
+    let text_right = passwords.x - 20.0;
+    let text = Rect::from_min_max(Pos2::new(login.right() + 12.0, bar.top()), Pos2::new(text_right, bar.bottom()));
     let tabs = Rect::from_min_max(strip.min + Vec2::new(8.0, 6.0), strip.max - Vec2::new(8.0, 8.0));
     BlockGeo { bar, strip, login, marks, settings, extensions, passwords, text, tabs }
 }
@@ -278,7 +458,8 @@ fn block(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     ui.painter().line_segment([g.bar.left_bottom(), g.bar.right_bottom()], Stroke::new(1.0, pal.line));
 
     login_button(ui, g.login, st, out);
-    if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, st.search, out) {
+    ui.data_mut(|d| d.insert_temp(uid("suggest-anchor"), g.bar));
+    if text_input(ui, g.text, input, st.focus_input, 16.0, pal, st.sites, &hint(st), out) {
         ui.painter().rect_stroke(g.bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph), StrokeKind::Inside);
     }
     passwords_button(ui, g.passwords, pal, out);
@@ -300,10 +481,22 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
         out.push(Action::ToggleMaximize);
     }
     let p = ui.painter();
-    p.rect_filled(area, 0, pal.row); // also the page backdrop while it loads
-    p.line_segment([g.row.left_bottom(), g.row.right_bottom()], Stroke::new(1.0, pal.line));
+    let open = (st.bookmarks_h / t::BOOKMARKS_H).clamp(0.0, 1.0);
+    // Glass: the row (and the bookmarks under it) lets Windows' frosted backdrop through.
+    let glass_h = g.row.height() + st.bookmarks_h;
+    let (top, below) = area.split_top_bottom_at_y(area.top() + glass_h);
+    p.rect_filled(top, 0, glass(pal.row));
+    p.rect_filled(below, 0, pal.row); // the page backdrop while it loads
+    p.line_segment([g.row.left_bottom(), g.row.right_bottom()], Stroke::new(1.0, pal.line.gamma_multiply(1.0 - open)));
     side_glow(p, g.row, g.pill, st);
+    if st.private {
+        stripes(ui, g.row, pal.text);
+    }
     let right = &st.side_palette; // for everything right of the address
+    let bar = Rect::from_min_size(g.row.left_bottom(), Vec2::new(g.row.width(), st.bookmarks_h));
+    if st.bookmarks_h >= 1.0 {
+        bookmarks_bar(ui, bar, st, out);
+    }
 
     login_button(ui, g.login, st, out);
     if let (Some(r), Some(label)) = (g.blocked, &st.blocked) {
@@ -327,7 +520,71 @@ fn page_row(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, o
     extensions_button(ui, g.extensions, right, out);
     settings_button(ui, g.settings, right, out);
     tabs_row(ui, g.tabs, g.row, st, out);
-    loading_line(ui, g.row, st, 1.0);
+    loading_line(ui, if open > 0.0 { g.row.union(bar) } else { g.row }, st, 1.0);
+}
+
+/// The slim row of bookmarks under the page's row: each site's icon and short name. It slides
+/// open as `r` grows to its full height; what doesn't fit is under » at the end.
+fn bookmarks_bar(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
+    let open = (r.height() / t::BOOKMARKS_H).clamp(0.0, 1.0);
+    let pal = st.palette.faded(1.0);
+    let p = ui.painter_at(r);
+    if st.private {
+        stripes(ui, r, pal.text);
+    }
+    p.line_segment([r.left_bottom() - Vec2::new(0.0, 0.5), r.right_bottom() - Vec2::new(0.0, 0.5)], Stroke::new(1.0, pal.line));
+    let ink = pal.faded(open * open);
+    let cy = r.bottom() - t::BOOKMARKS_H / 2.0; // the items come down with the row's bottom edge
+    let more = Rect::from_center_size(Pos2::new(r.right() - 22.0, cy), Vec2::new(26.0, 22.0));
+    let mut x = r.left() + 8.0;
+    let mut cut = false;
+    for (i, b) in st.bookmarks.iter().enumerate() {
+        let name = p.layout_no_wrap(b.name.clone(), t::regular(12.0), ink.text);
+        let name_w = name.size().x.min(150.0);
+        let w = 8.0 + 14.0 + 7.0 + name_w + 10.0;
+        if x + w > more.left() - 4.0 {
+            cut = true;
+            break;
+        }
+        let item = Rect::from_min_size(Pos2::new(x, cy - 11.0), Vec2::new(w, 22.0));
+        let resp = ui.interact(item, uid(("bookmark", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&b.url);
+        if resp.hovered() {
+            p.rect_filled(item, 6, ink.hover);
+        }
+        let tile = Rect::from_center_size(Pos2::new(item.left() + 15.0, cy), Vec2::splat(14.0));
+        match st.bookmark_icons.get(i).copied().flatten() {
+            Some(icon) => { p.image(icon, tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(open)); }
+            None => {
+                p.rect_filled(tile, 3, ink.tile);
+                let letter: String = b.name.chars().next().unwrap_or('·').to_uppercase().collect();
+                p.text(tile.center(), Align2::CENTER_CENTER, letter, t::semibold(8.5), ink.dim);
+            }
+        }
+        let mut job = LayoutJob::single_section(b.name.clone(), TextFormat { font_id: t::regular(12.0), color: ink.text, ..Default::default() });
+        job.wrap = egui::text::TextWrapping::truncate_at_width(name_w + 1.0);
+        let galley = p.layout_job(job);
+        p.galley(Pos2::new(tile.right() + 7.0, cy - galley.size().y / 2.0), galley, ink.text);
+        let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
+        if new_tab {
+            out.push(Action::OpenUrl(b.url.clone(), true));
+        } else if resp.clicked() {
+            out.push(Action::OpenUrl(b.url.clone(), false));
+        }
+        if resp.secondary_clicked() {
+            out.push(Action::BookmarkMenu(i));
+        }
+        x += w + 2.0;
+    }
+    if cut {
+        let resp = ui.interact(more, uid("bookmarks-more"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("All bookmarks (Ctrl+Shift+D)");
+        if resp.hovered() {
+            p.rect_filled(more, 6, ink.hover);
+        }
+        p.text(more.center(), Align2::CENTER_CENTER, "»", t::regular(14.0), ink.dim);
+        if resp.clicked() {
+            out.push(Action::Bookmarks);
+        }
+    }
 }
 
 /// Between the block (`st.page` 0) and the page row (1), while the window grows or shrinks.
@@ -360,7 +617,7 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
         // outline come in later than the bar itself.
         let text = b.text.translate(Vec2::new(0.0, bar.center().y - b.bar.center().y));
         let faded = pal.faded(bar_alpha.powi(2));
-        text_input(ui, text, input, st.focus_input, 16.0, &faded, st.sites, st.search, out);
+        text_input(ui, text, input, st.focus_input, 16.0, &faded, st.sites, &hint(st), out);
     }
     if st.focus_input {
         painter.rect_stroke(bar, BAR_CORNERS, Stroke::new(1.5, pal.glyph.gamma_multiply(bar_alpha.powi(3))), StrokeKind::Inside);
@@ -370,6 +627,9 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     painter.line_segment([band.left_bottom(), band.right_bottom()], Stroke::new(1.0, pal.line.gamma_multiply(p)));
     painter.rect_stroke(shape, radius, Stroke::new(1.0, pal.line.gamma_multiply(1.0 - p)), StrokeKind::Inside);
     side_glow(&painter, band, r.pill, st);
+    if st.private {
+        stripes(ui, band, pal.text.gamma_multiply(p));
+    }
     let right = &st.side_palette;
 
     login_button(ui, mix(b.login, r.login), st, out);
@@ -394,6 +654,10 @@ fn morph(ui: &mut Ui, area: Rect, st: &ChromeState<'_>, input: &mut String, out:
     reload_button(ui, r.reload, &faded.palette, out);
     tabs_row(ui, mix(b.tabs, r.tabs), band, st, out);
     loading_line(ui, band, st, row_alpha);
+    if st.bookmarks_h >= 1.0 {
+        let bar = Rect::from_min_size(band.left_bottom(), Vec2::new(band.width(), st.bookmarks_h));
+        bookmarks_bar(ui, bar, &faded, out);
+    }
 }
 
 /// One soft shadow under the block.
@@ -484,7 +748,8 @@ fn side_button(ui: &mut Ui, r: Rect, name: &str, icon: Option<egui::TextureId>, 
     }
     match icon {
         Some(icon) => {
-            ui.painter().image(icon, r.shrink(5.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            let ink = if name == "ChatGPT" { pal.text } else { Color32::WHITE }; // its mark is white
+            ui.painter().image(icon, r.shrink(6.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), ink);
         }
         None => {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, name.chars().next().unwrap_or('E'), t::semibold(13.0), pal.text);
@@ -493,7 +758,7 @@ fn side_button(ui: &mut Ui, r: Rect, name: &str, icon: Option<egui::TextureId>, 
     if resp.clicked() {
         out.push(Action::Side);
     }
-    if resp.secondary_clicked() { out.push(Action::AddressMenu); }
+    if resp.secondary_clicked() { out.push(Action::PanelMenu); }
 }
 
 /// A key, for the saved passwords, in the same thin line.
@@ -534,9 +799,10 @@ pub enum Setting {
     Choose,
     Remove,
     Close,
+    ClearHistory,
 }
 
-const SETTINGS_W: f32 = 340.0;
+pub const SETTINGS_W: f32 = 340.0;
 
 fn settings_rect(toolbar: Rect, work_area: Option<Rect>, mut size: Vec2) -> Rect {
     const GAP: f32 = 8.0;
@@ -554,8 +820,20 @@ fn settings_rect(toolbar: Rect, work_area: Option<Rect>, mut size: Vec2) -> Rect
 
 /// A small window of Aero's own under the block or the page row, filled by `add`.
 /// Returns what `add` did, whether Esc was pressed, and whether the window has the keyboard.
-fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, height: f32, keyboard: bool, mut add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
-    let size = Vec2::new(SETTINGS_W, height);
+fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, height: f32, keyboard: bool, add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
+    panel_with(ctx, title, toolbar, work_area, SETTINGS_W, height, keyboard, add)
+}
+
+/// [`panel`] at another width.
+#[allow(clippy::too_many_arguments)]
+fn panel_with<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<Rect>, width: f32, height: f32, keyboard: bool, mut add: impl FnMut(&mut Ui, &t::Palette) -> R) -> (R, bool, bool) {
+    // As tall as what's in it last frame, up to `height`; beyond that it scrolls.
+    let fit = uid((title, "fit"));
+    let measured = ctx.data(|d| d.get_temp::<f32>(fit));
+    // Hidden until its contents are measured, so it never opens too tall and then snaps; after
+    // that it eases to each page's height.
+    let height = measured.map_or(height, |h| ctx.animate_value_with_time(uid((title, "fit-h")), h.min(height), 0.12));
+    let size = Vec2::new(width, height);
     let rect = settings_rect(toolbar, work_area, size);
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
@@ -567,10 +845,11 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
         .with_resizable(false)
         .with_taskbar(false)
         .with_active(keyboard)
+        .with_visible(measured.is_some())
         .with_always_on_top();
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
         let pal = t::Palette::for_theme(ctx.theme());
-        ui.painter().rect(ui.max_rect().shrink(0.5), 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
+        ui.painter().rect(ui.max_rect().shrink(0.5), 16, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
 
         let v = ui.visuals_mut();
@@ -587,14 +866,20 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
         v.widgets.hovered.weak_bg_fill = pal.tile_active;
 
         let done = egui::ScrollArea::vertical().show(ui, |ui| {
-            let inside = egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
+            let inside = egui::Frame::NONE.inner_margin(if width > SETTINGS_W { 26 } else { 18 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.spacing_mut().button_padding = Vec2::new(12.0, 6.0);
                 ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(0.0);
                 add(ui, &pal)
             });
+            let h = inside.response.rect.height().ceil();
+            if ctx.data(|d| d.get_temp::<f32>(fit)) != Some(h) {
+                ctx.data_mut(|d| d.insert_temp(fit, h));
+                ctx.request_repaint();
+            }
             inside.inner
         });
+        reveal(ctx);
         (done.inner, esc, focused)
     })
 }
@@ -605,81 +890,282 @@ fn panel<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Option<R
 pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
     let least = picture.unwrap_or(0.0);
     let picture = picture.is_some();
-    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, 394.0, true, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, 560.0, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
+        // A small grey heading above its controls.
         let section = |ui: &mut Ui, name: &str| {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(name).font(t::semibold(13.5)));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(name).font(t::semibold(12.0)).color(pal.dim));
+        };
+        let slider = |ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, shown: String| {
+            section(ui, name);
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 64.0;
+                track_slider(ui, pal, name, value, range, w);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text(&shown).color(pal.glyph)));
+            });
         };
         let key = uid("settings-category");
         let mut category = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Settings").font(t::semibold(20.0)));
+            ui.label(egui::RichText::new("Settings").font(t::semibold(15.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Close settings").clicked() {
+                let x = ui.add(egui::Button::new(egui::RichText::new("×").font(t::regular(18.0)).color(pal.dim)).frame(false));
+                if x.on_hover_text("Close settings").clicked() {
                     click = Some(Setting::Close);
                 }
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in ["Appearance", "Browsing", "Privacy"].into_iter().enumerate() {
-                if ui.selectable_label(category == i, text(name)).clicked() { category = i; }
-            }
-        });
+        let names = ["Appearance", "Browsing", "Privacy"];
+        segmented(ui, pal, &mut category, &names, false);
         ui.data_mut(|d| d.insert_temp(key, category));
-        ui.separator();
+        ui.add_space(2.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(r.x_range().expand(18.0), r.center().y, Stroke::new(1.0, pal.line));
         match category {
             0 => {
                 section(ui, "Theme");
-                ui.horizontal_wrapped(|ui| {
-                    for (mode, label) in Appearance::OPTIONS {
-                        ui.selectable_value(&mut s.appearance, mode, text(label));
+                let mut theme = Appearance::OPTIONS.iter().position(|(m, _)| *m == s.appearance).unwrap_or(0);
+                segmented(ui, pal, &mut theme, &Appearance::OPTIONS.map(|(_, l)| l), true);
+                if Appearance::OPTIONS[theme].0 != s.appearance {
+                    s.appearance = Appearance::OPTIONS[theme].0;
+                    // Spreads out from where you pressed, unless motion is off.
+                    let from = ui.input(|i| i.pointer.interact_pos().zip(i.viewport().inner_rect).map(|(p, w)| p + w.min.to_vec2()));
+                    let to = theme_preference(s.appearance);
+                    if !(s.animations && from.is_some_and(|from| start_reveal(ui.ctx(), to, from))) {
+                        ui.ctx().set_theme(to);
                     }
-                });
-                ui.checkbox(&mut s.page_colors, text("Tint toolbar with page colors"));
-                ui.checkbox(&mut s.animations, text("Animate window and side panel"));
+                }
+                ui.add_space(2.0);
+                switch(ui, pal, &mut s.page_colors, "Row takes the page's colour");
+                switch(ui, pal, &mut s.animations, "Smooth window motion");
                 section(ui, "Background picture");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(text(if picture { "Change picture…" } else { "Choose picture…" })).clicked() {
+                ui.horizontal(|ui| {
+                    if ui.button(text(if picture { "Change…" } else { "Choose…" })).clicked() {
                         click = Some(Setting::Choose);
                     }
                     if picture && ui.button(text("Remove")).clicked() { click = Some(Setting::Remove); }
                 });
                 if picture {
-                    for (name, value, range) in [("Darken", &mut s.dim, least..=MAX_DIM), ("Position", &mut s.at, 0.0..=1.0)] {
-                        ui.horizontal(|ui| {
-                            ui.label(text(name));
-                            let slider = ui.add(egui::Slider::new(value, range).show_value(false));
-                            slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
-                        });
-                    }
+                    let dim = format!("{:.0}%", s.dim * 100.0);
+                    slider(ui, "Darken", &mut s.dim, least..=MAX_DIM, dim);
+                    let at = format!("{:.0}%", s.at * 100.0);
+                    slider(ui, "Position", &mut s.at, 0.0..=1.0, at);
                 }
             }
             1 => {
                 section(ui, "Search engine");
-                ui.horizontal_wrapped(|ui| {
-                    for (i, (name, _)) in SEARCH.iter().enumerate() {
-                        ui.selectable_value(&mut s.search, i, text(name));
-                    }
-                });
-                section(ui, "Tabs and side panel");
-                ui.checkbox(&mut s.restore, text("Restore tabs at launch"));
-                ui.add(egui::Slider::new(&mut s.side_w, SIDE_W).text("Panel width").suffix(" px"));
-                section(ui, "Performance");
-                ui.checkbox(&mut s.low_memory, text("Use less memory after restart"));
-                ui.label(text("Idle tabs unload sooner. Unsaved edits in those tabs may be lost.").color(pal.dim));
+                let names: Vec<&str> = SEARCH.iter().map(|(n, _)| *n).collect();
+                segmented(ui, pal, &mut s.search, &names, true);
+                section(ui, "Tabs");
+                switch(ui, pal, &mut s.restore, "Open last time's tabs");
+                let shown = format!("{:.0} px", s.side_w);
+                slider(ui, "Side panel width", &mut s.side_w, SIDE_W, shown);
+                section(ui, "Memory");
+                switch(ui, pal, &mut s.low_memory, "Use less memory");
+                ui.label(text("Hidden tabs let go sooner. From the next start.").font(t::regular(12.5)).color(pal.dim));
             }
             _ => {
-                ui.checkbox(&mut s.block_ads, text("Block ads and trackers"));
-                ui.checkbox(&mut s.save_logins, text("Offer to save passwords"));
-                ui.checkbox(&mut s.remember_sites, text("Remember new sites for suggestions"));
-                ui.label(text("Manage saved passwords and visited sites from the browser toolbar.").color(pal.dim));
+                switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
+                switch(ui, pal, &mut s.save_logins, "Offer to save passwords");
+                switch(ui, pal, &mut s.remember_sites, "Remember pages for history");
+                ui.add_space(2.0);
+                if ui.button(text("Clear history…")).clicked() {
+                    click = Some(Setting::ClearHistory);
+                }
             }
         }
         click
     });
     (click.or(esc.then_some(Setting::Close)), focused)
+}
+
+/// What was pressed in [`welcome_panel`].
+pub enum Welcome {
+    Start,
+    Skip,
+    /// Keep the choices, then open Google's sign-in.
+    Login,
+    /// Import passwords from Firefox; the greeting stays.
+    Import,
+}
+
+/// The first start's greeting: search engine, ad blocking and memory, then "Start browsing".
+/// Changes to `s` are kept only on Start.
+pub fn welcome_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings) -> (Option<Welcome>, bool) {
+    let (click, esc, focused) = panel_with(ctx, "Welcome to Aero", toolbar, work_area, WELCOME_W, 640.0, true, |ui, pal| {
+        let mut click = None;
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let heading = |ui: &mut Ui, text: &str| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(text).font(t::semibold(13.0)).color(pal.dim));
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Make Aero yours").font(t::semibold(20.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let skip = egui::Button::new(egui::RichText::new("Skip").font(t::regular(14.0)).color(pal.dim)).frame(false);
+                if ui.add(skip).on_hover_text("Keep the usual settings").clicked() {
+                    click = Some(Welcome::Skip);
+                }
+            });
+        });
+        heading(ui, "Search engine");
+        let names: Vec<&str> = SEARCH.iter().map(|(n, _)| *n).collect();
+        segmented(ui, pal, &mut s.search, &names, true);
+        heading(ui, "Browsing");
+        switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
+        switch(ui, pal, &mut s.low_memory, "Use less memory");
+        ui.label(egui::RichText::new("Hidden tabs let go sooner. From the next start.").font(t::regular(12.5)).color(pal.dim));
+        heading(ui, "Your account");
+        ui.horizontal(|ui| {
+            let login = egui::Button::new(egui::RichText::new("Log in with Google").font(t::medium(13.5)));
+            if ui.add(login).on_hover_text("Opens Google's sign-in; your picture then shows in the bar").clicked() {
+                click = Some(Welcome::Login);
+            }
+            let import = egui::Button::new(egui::RichText::new("Import passwords").font(t::medium(13.5)));
+            if ui.add(import).on_hover_text("From a file Firefox saved (Passwords > Export)").clicked() {
+                click = Some(Welcome::Import);
+            }
+        });
+        ui.add_space(6.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(r.x_range().expand(26.0), r.center().y, Stroke::new(1.0, pal.line));
+        ui.add_space(2.0);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new("Change any time in Settings.").font(t::regular(13.0)).color(pal.dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The one bright button: the row's text colour as its fill, so it inverts with the theme.
+                let start = egui::Button::new(egui::RichText::new("Start browsing").font(t::semibold(14.0)).color(pal.row))
+                    .fill(pal.text)
+                    .corner_radius(16)
+                    .min_size(Vec2::new(0.0, 34.0));
+                if ui.add(start).clicked() {
+                    click = Some(Welcome::Start);
+                }
+            });
+        });
+        click
+    });
+    (click.or(esc.then_some(Welcome::Skip)), focused)
+}
+
+/// How wide the first start's greeting is.
+pub const WELCOME_W: f32 = 440.0;
+
+/// A row of choices; the picked one is lighter. `boxed` puts them in a tray (for values) rather
+/// than leaving them loose (for pages).
+fn segmented(ui: &mut Ui, pal: &t::Palette, picked: &mut usize, names: &[&str], boxed: bool) {
+    let frame = if boxed { egui::Frame::NONE.fill(pal.tile).corner_radius(9).inner_margin(3) } else { egui::Frame::NONE };
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // The highlight is painted behind the names once their places are known, and slides
+            // from the old pick to the new one.
+            let behind = ui.painter().add(egui::Shape::Noop);
+            let mut picked_rect = None;
+            for (i, name) in names.iter().enumerate() {
+                let on = *picked == i;
+                let label = egui::RichText::new(*name).font(t::regular(13.0)).color(if on { pal.text } else { pal.dim });
+                // Framed for its padding, but see-through: the sliding highlight is the only fill.
+                let b = egui::Button::new(label).corner_radius(7).frame_when_inactive(false).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+                let r = ui.add(b);
+                if r.clicked() {
+                    *picked = i;
+                }
+                if on {
+                    picked_rect = Some(r.rect);
+                }
+            }
+            if let Some(r) = picked_rect {
+                let id = uid((names.first().copied(), "slide"));
+                let now = ui.input(|i| i.time);
+                // Where it slides from, where to, and when it set off.
+                let (mut from, mut to, mut since) = ui.data(|d| d.get_temp::<(Rect, Rect, f64)>(id)).unwrap_or((r, r, now));
+                let k = ease_out(((now - since) / 0.2) as f32);
+                if to != r {
+                    from = from.lerp_towards(&to, k);
+                    (to, since) = (r, now);
+                }
+                let k = ease_out(((now - since) / 0.2) as f32);
+                ui.data_mut(|d| d.insert_temp(id, (from, to, since)));
+                if k < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                ui.painter().set(behind, egui::Shape::rect_filled(from.lerp_towards(&to, k), 7, pal.tile_active));
+            }
+        });
+    });
+}
+
+/// A slider: a thin track, the part up to the knob lighter, and a white knob. Arrow keys move it.
+fn track_slider(ui: &mut Ui, pal: &t::Palette, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32) {
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
+    let (lo, hi) = (*range.start(), *range.end());
+    let x = r.x_range().shrink(8.0);
+    if let Some(p) = resp.interact_pointer_pos() {
+        *value = egui::remap_clamp(p.x, x, lo..=hi);
+        resp.mark_changed();
+    }
+    if resp.has_focus() {
+        let step = (hi - lo) / 50.0;
+        let d = ui.input(|i| i.num_presses(Key::ArrowRight) as f32 - i.num_presses(Key::ArrowLeft) as f32);
+        if d != 0.0 {
+            *value = (*value + d * step).clamp(lo, hi);
+            resp.mark_changed();
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::slider(true, *value as f64, name));
+    let k = egui::remap_clamp(*value, lo..=hi, x);
+    let y = r.center().y;
+    let p = ui.painter();
+    p.rect_filled(Rect::from_x_y_ranges(x, y - 2.0..=y + 2.0), 2, pal.tile_active);
+    p.rect_filled(Rect::from_x_y_ranges(x.min..=k, y - 2.0..=y + 2.0), 2, pal.glyph);
+    p.circle_filled(Pos2::new(k, y), 8.0, pal.text);
+    if resp.has_focus() {
+        p.circle_stroke(Pos2::new(k, y), 10.5, Stroke::new(1.5, pal.text));
+    }
+}
+
+/// An on/off switch with its words on the left, across the whole width.
+fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
+    let p = ui.painter();
+    p.text(r.left_center(), Align2::LEFT_CENTER, label, t::regular(13.0), pal.text);
+    let k = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let track = Rect::from_center_size(Pos2::new(r.right() - 15.0, r.center().y), Vec2::new(30.0, 18.0));
+    p.rect_filled(track, 9, lerp_color(pal.tile_active, pal.text, k));
+    if resp.has_focus() {
+        p.rect_stroke(track.expand(2.0), 11, Stroke::new(1.5, pal.text), StrokeKind::Outside);
+    }
+    let knob = Pos2::new(egui::lerp(track.left() + 9.0..=track.right() - 9.0, k), track.center().y);
+    p.circle_filled(knob, 6.0, lerp_color(pal.dim, pal.row, k));
+}
+
+/// 0 → 1, slow at both ends; clamped.
+fn ease_in_out(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 }
+}
+
+/// 0 → 1, fast at first and settling at the end; clamped.
+/// The row's colour as glass, when Windows draws its frosted backdrop behind the page window.
+fn glass(row: Color32) -> Color32 {
+    if crate::platform::glass() { row.gamma_multiply(0.72) } else { row }
+}
+
+fn ease_out(x: f32) -> f32 {
+    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+}
+
+fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+    Color32::from_rgba_unmultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
 }
 
 /// The password list, while it's open.
@@ -1020,6 +1506,114 @@ pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], se
     })
 }
 
+/// One page in the list under the search bar.
+pub struct Suggestion {
+    pub title: String,
+    pub host: String,
+    /// When it was opened ("14:02", "Tue"); empty for a bookmark.
+    pub when: String,
+    pub icon: Option<egui::TextureId>,
+    pub bookmark: bool,
+}
+
+pub enum SuggestPick {
+    /// The row, and whether in a new tab (Ctrl or middle click).
+    Open(usize, bool),
+    /// Its × was clicked: take it out of history.
+    Forget(usize),
+}
+
+/// History, as a list under the search bar (or the address while you type there): the pages
+/// opened last, or those matching what's typed. Like the saved logins it's a small window of
+/// Aero's own, so a page can't cover or read it. `at` (its top left) and `width` are in points on
+/// the screen; it fades and drops in as `shown` goes from 0 to 1. Returns a pick, and whether
+/// the list has the keyboard (it had a click).
+pub fn suggestions(ctx: &egui::Context, at: Pos2, width: f32, rows: &[Suggestion], selected: Option<usize>, shown: f32) -> (Option<SuggestPick>, bool) {
+    const ROW: f32 = 34.0;
+    const SHADOW: f32 = 18.0; // room around it for its shadow; the window is see-through there
+    let size = Vec2::new(width + 2.0 * SHADOW, ROW * rows.len() as f32 + 12.0 + 2.0 * SHADOW);
+    let id = egui::ViewportId::from_hash_of((WINDOW.get(), "suggestions"));
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Aero history")
+        .with_position(at - Vec2::new(SHADOW, SHADOW))
+        .with_inner_size(size)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_has_shadow(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_always_on_top()
+        .with_active(false);
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        let pal = t::Palette::for_theme(ctx.theme());
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
+        let ease = 1.0 - (1.0 - shown).powi(3);
+        let panel = ui.max_rect().shrink(SHADOW).translate(Vec2::new(0.0, -6.0 * (1.0 - ease)));
+        ui.set_opacity(ease);
+        ui.painter().add(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(panel, 12));
+        ui.painter().rect(panel, 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        let new_tab = ui.input(|i| i.modifiers.command);
+        let mut pick = None;
+        for (i, row) in rows.iter().enumerate() {
+            let r = Rect::from_min_size(panel.min + Vec2::new(6.0, 6.0 + i as f32 * ROW), Vec2::new(panel.width() - 12.0, ROW));
+            let resp = ui.interact(r, uid(("suggestion", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let p = ui.painter();
+            let hovered = ui.rect_contains_pointer(r);
+            if hovered || selected == Some(i) {
+                p.rect_filled(r, 8, pal.hover);
+            }
+            let tile = Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(16.0));
+            match row.icon {
+                Some(icon) => { p.image(icon, tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
+                None => {
+                    p.rect_filled(tile, 4, pal.tile);
+                    let name = if row.title.is_empty() { &row.host } else { &row.title };
+                    let letter: String = name.chars().next().unwrap_or('·').to_uppercase().collect();
+                    p.text(tile.center(), Align2::CENTER_CENTER, letter, t::semibold(9.5), pal.dim);
+                }
+            }
+            // Right end: when it was opened (a star for a bookmark); on hover a × to forget it.
+            let x = Rect::from_center_size(Pos2::new(r.right() - 18.0, r.center().y), Vec2::splat(22.0));
+            let mut right = r.right() - 12.0;
+            if hovered && !row.bookmark {
+                let xr = ui.interact(x, uid(("forget", i)), Sense::click()).on_hover_text("Remove from history (Shift+Delete)");
+                if xr.hovered() {
+                    p.rect_filled(x, 6, pal.active);
+                }
+                let (c, s) = (x.center(), Stroke::new(1.4, pal.dim));
+                p.line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], s);
+                p.line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], s);
+                if xr.clicked() {
+                    pick = Some(SuggestPick::Forget(i));
+                }
+                right = x.left() - 4.0;
+            } else if row.bookmark {
+                star(p, x.center(), 5.5, Some(pal.dim), Stroke::NONE);
+                right = x.left() - 4.0;
+            } else {
+                let when = p.layout_no_wrap(row.when.clone(), t::regular(12.0), pal.dim);
+                right -= when.size().x;
+                p.galley(Pos2::new(right, r.center().y - when.size().y / 2.0), when, pal.dim);
+                right -= 12.0;
+            }
+            // Title, then the site in grey, cut off with "…" when they don't fit.
+            let mut job = LayoutJob::default();
+            let title = if row.title.is_empty() { row.host.clone() } else { row.title.clone() };
+            job.append(&title, 0.0, TextFormat { font_id: t::regular(13.5), color: pal.text, ..Default::default() });
+            if !row.title.is_empty() && !row.host.is_empty() {
+                job.append(&format!("  {}", row.host), 0.0, TextFormat { font_id: t::regular(12.0), color: pal.dim, ..Default::default() });
+            }
+            job.wrap = egui::text::TextWrapping::truncate_at_width(right - tile.right() - 10.0);
+            let galley = p.layout_job(job);
+            p.galley(Pos2::new(tile.right() + 10.0, r.center().y - galley.size().y / 2.0), galley, pal.text);
+            if pick.is_none() && (resp.clicked() || resp.middle_clicked()) {
+                pick = Some(SuggestPick::Open(i, new_tab || resp.middle_clicked()));
+            }
+        }
+        (pick, focused)
+    })
+}
+
 fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut Vec<Action>) {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(r, uid("back"), sense);
@@ -1067,6 +1661,10 @@ fn mark_centres<const N: usize>(bar: Rect, margin: f32) -> [Pos2; N] {
 }
 
 fn login_size(ui: &Ui, st: &ChromeState<'_>) -> Vec2 {
+    if st.private {
+        let galley = ui.painter().layout_no_wrap("Private".into(), t::semibold(12.5), st.palette.text);
+        return Vec2::new(galley.size().x + 30.0, 26.0);
+    }
     if st.avatar.is_some() {
         return Vec2::splat(26.0);
     }
@@ -1077,6 +1675,14 @@ fn login_size(ui: &Ui, st: &ChromeState<'_>) -> Vec2 {
 /// Your round Google picture, or a small white "Log in" pill before you sign in.
 fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action>) {
     let pal = &st.palette;
+    if st.private {
+        // In Log in's place: a crossed-out eye and "Private". Nothing to click.
+        ui.interact(r, uid("private"), Sense::hover())
+            .on_hover_text("Private window: its history, cookies and tabs are forgotten when it closes");
+        private_eye(ui.painter(), Pos2::new(r.left() + 10.0, r.center().y), pal.text);
+        ui.painter().text(Pos2::new(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, "Private", t::semibold(12.5), pal.text);
+        return;
+    }
     let resp = ui.interact(r, uid("login"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let resp = if let Some(pic) = st.avatar {
         egui::Image::new((pic, r.size())).corner_radius(13).paint_at(ui, r);
@@ -1093,13 +1699,13 @@ fn login_button(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, out: &mut Vec<Action
 }
 
 /// A frameless one-line text box. Enter sends `Action::Go`. Returns whether it has focus.
-fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, pal: &t::Palette, sites: &Sites, search: &str, out: &mut Vec<Action>) -> bool {
+fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, pal: &t::Palette, sites: &Sites, hint: &str, out: &mut Vec<Action>) -> bool {
     let edit = TextEdit::singleline(input)
         .id(uid("address-input"))
         .frame(egui::Frame::NONE)
         .font(t::regular(size))
         .text_color(pal.text)
-        .hint_text(format!("Search {search} or type a URL"))
+        .hint_text(hint)
         .align(Align2::LEFT_CENTER)
         .desired_width(r.width());
     // Cursor and selection in the row's own ink: white on dark rows, black on light ones.
@@ -1109,6 +1715,7 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
     ui.visuals_mut().weak_text_color = Some(pal.dim); // the hint
     let resp = ui.put(r, edit);
     if resp.secondary_clicked() { out.push(Action::AddressMenu); }
+    if resp.clicked() { out.push(Action::Suggest); }
     // Select it all, so typing replaces the old address. egui drops a selection made before the
     // box has the keyboard, so this waits until it does.
     let select = uid("address-select-all");
@@ -1219,7 +1826,12 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
     }
     ui.painter().rect_filled(r, 10, pal.pill);
 
-    let text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), r.max - Vec2::new(12.0, 0.0));
+    let mut text_r = Rect::from_min_max(r.min + Vec2::new(14.0, 0.0), r.max - Vec2::new(12.0, 0.0));
+    if !editing {
+        text_r.max.x = pill_marks(ui, r, st, resp.hovered(), out) - 6.0;
+    } else {
+        ui.data_mut(|d| d.insert_temp(uid("suggest-anchor"), r));
+    }
     if editing {
         let focused = text_input(ui, text_r, input, first || st.focus_input, 13.5, pal, st.sites, st.search, out);
         if focused {
@@ -1257,6 +1869,58 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
         p.text(Pos2::new(left + mark, r.center().y), Align2::LEFT_CENTER, host, t::regular(13.0), pal.text);
     }
     ui.data_mut(|d| d.insert_temp(editing_id, editing));
+}
+
+/// At the address pill's right end: the zoom ("125%", click for 100%) and the bookmark star
+/// (filled when kept; an outline only while the pointer is on the pill). Returns where they begin.
+fn pill_marks(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, pill_hovered: bool, out: &mut Vec<Action>) -> f32 {
+    let (pal, ctx) = (&st.palette, ui.ctx().clone());
+    let cy = r.center().y;
+    let mut left = r.right() - 6.0;
+    if let Some(kept) = st.bookmarked {
+        let hit = Rect::from_center_size(Pos2::new(r.right() - 17.0, cy), Vec2::splat(22.0));
+        let resp = ui.interact(hit, uid("star"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if kept { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" });
+        let on = ctx.animate_bool_with_time(uid("star-on"), kept, 0.22);
+        let shown = ctx.animate_bool_with_time(uid("star-shown"), kept || pill_hovered || resp.hovered(), 0.12);
+        if shown > 0.0 {
+            // A small pop as it fills or empties.
+            let radius = 6.4 * (1.0 + 0.28 * (on * std::f32::consts::PI).sin());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(hit, 6, pal.hover);
+            }
+            let ink = if resp.hovered() { pal.text } else { pal.dim };
+            star(p, hit.center(), radius, None, Stroke::new(1.2, ink.gamma_multiply(shown * (1.0 - on))));
+            if on > 0.0 {
+                star(p, hit.center(), radius, Some(pal.text.gamma_multiply(on)), Stroke::NONE);
+            }
+        }
+        if resp.clicked() {
+            out.push(Action::Bookmark);
+        }
+        left = hit.left() - 2.0;
+    }
+    let (zoom, fresh) = st.zoom;
+    let shown = ctx.animate_bool_with_time(uid("zoom-shown"), zoom != 100 || fresh > 0.0, 0.15);
+    let alpha = if zoom != 100 { shown } else { shown.min(fresh) };
+    if alpha > 0.0 {
+        let label = format!("{zoom}%");
+        let w = ui.painter().layout_no_wrap(label.clone(), t::regular(11.5), pal.text).size().x + 12.0;
+        let badge = Rect::from_min_max(Pos2::new(left - w * shown, cy - 10.0), Pos2::new(left, cy + 10.0));
+        let resp = ui.interact(badge, uid("zoom"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Zoom for this site. Click for 100% (Ctrl 0); Ctrl + and Ctrl − change it");
+        let p = ui.painter_at(badge);
+        // Bright just after a change, then quiet.
+        let ink = Color32::from(egui::Rgba::from(pal.dim) * (1.0 - fresh) + egui::Rgba::from(pal.text) * fresh);
+        p.rect_filled(badge, 7, if resp.hovered() { pal.hover } else { pal.text.gamma_multiply(0.07 + 0.08 * fresh) }.gamma_multiply(alpha));
+        p.text(badge.center(), Align2::CENTER_CENTER, label, t::regular(11.5), ink.gamma_multiply(alpha));
+        if resp.clicked() {
+            out.push(Action::Zoom(0));
+        }
+        left = badge.left() - 2.0;
+    }
+    left
 }
 
 /// Plain Windows-style marks: no circles, no hover highlight. Each comes with how visible it is.
@@ -1584,8 +2248,21 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         if i.consume_key(Modifiers::COMMAND, Key::T) {
             out.push(Action::NewTab);
         }
-        if i.consume_key(Modifiers::COMMAND, Key::N) {
+        // Before Ctrl+N, which would match with Shift held too.
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
+            out.push(Action::NewPrivateWindow);
+        } else if i.consume_key(Modifiers::COMMAND, Key::N) {
             out.push(Action::NewWindow);
+        }
+        // While a page has the keyboard, the engine zooms it itself and Aero hears of it.
+        if i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND, Key::Equals) {
+            out.push(Action::Zoom(1));
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+            out.push(Action::Zoom(-1));
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+            out.push(Action::Zoom(0));
         }
         if i.consume_key(Modifiers::COMMAND, Key::W) {
             if let Some(tab) = tabs.active() {
@@ -1692,6 +2369,12 @@ mod tests {
             avatar: None,
             icons: HashMap::new(),
             side: None,
+            zoom: (100, 0.0),
+            bookmarked: Some(false),
+            bookmarks: &[],
+            bookmarks_h: 0.0,
+            bookmark_icons: Vec::new(),
+            private: false,
         };
         let mut down = false;
         let mut frames = Vec::new();
@@ -1765,4 +2448,115 @@ mod tests {
         let (pill, label) = fit_row(smallest, Some(80.0));
         assert!(label.is_none() && pill + t::MIN_TAB_W + 34.0 + 44.0 + 30.0 <= smallest, "{pill}");
     }
+}
+
+/// One line of [`menu`]: an empty label is a divider.
+pub struct MenuItem<'a> {
+    pub label: &'a str,
+    pub key: &'a str,
+    pub icon: Option<(egui::TextureId, Color32)>,
+    pub checked: bool,
+}
+
+pub enum MenuOutcome {
+    Pick(usize),
+    /// Escape, or you pressed somewhere else.
+    Close,
+}
+
+/// Aero's own right-click menu, a small window of its own so it can lie over the page.
+/// Returns what was picked, and whether it has the keyboard.
+/// `shown` runs 0 → 1 as it opens: it fades in, like the history list.
+pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem<'_>], shown: f32) -> (Option<MenuOutcome>, bool) {
+    const ROW: f32 = 30.0;
+    const DIVIDER: f32 = 11.0;
+    let pal = t::Palette::for_theme(ctx.theme());
+    let width = items.iter().map(|i| {
+        let w = |text: &str, size| ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), t::regular(size), pal.text).size().x);
+        let icon = if i.icon.is_some() { 26.0 } else { 0.0 };
+        20.0 + icon + w(i.label, 13.5) + if i.key.is_empty() { 0.0 } else { 28.0 + w(i.key, 12.0) } + if i.checked { 24.0 } else { 0.0 }
+    }).fold(170.0_f32, f32::max) + 10.0;
+    let height = items.iter().map(|i| if i.label.is_empty() { DIVIDER } else { ROW }).sum::<f32>() + 10.0;
+    // Opens down and right of the pointer, or the other way where the screen ends.
+    let mut min = at;
+    if let Some(w) = work {
+        if min.x + width > w.right() { min.x = (at.x - width).max(w.left()); }
+        if min.y + height > w.bottom() { min.y = (at.y - height).max(w.top()); }
+    }
+    let id = egui::ViewportId::from_hash_of((WINDOW.get(), "menu"));
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Aero menu")
+        .with_position(min)
+        .with_inner_size(Vec2::new(width, height))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_has_shadow(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_always_on_top();
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
+        // Edge to edge, like the login list: a see-through margin for a shadow shows as a grey box on Windows.
+        let ease = 1.0 - (1.0 - shown).powi(3);
+        ui.set_opacity(ease);
+        if shown < 1.0 { ctx.request_repaint(); }
+        let panel = ui.max_rect();
+        ui.painter().rect(panel.shrink(0.5), 10, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
+        // The arrow keys move a highlight, which the pointer also sets.
+        let lit_id = uid("menu-lit");
+        let mut lit = ui.data(|d| d.get_temp::<usize>(lit_id));
+        let usable: Vec<usize> = (0..items.len()).filter(|&i| !items[i].label.is_empty()).collect();
+        let step = |lit: Option<usize>, down: bool| {
+            let at = lit.and_then(|l| usable.iter().position(|&u| u == l));
+            Some(match (at, down) {
+                (None, true) => usable[0],
+                (None, false) => usable[usable.len() - 1],
+                (Some(a), true) => usable[(a + 1) % usable.len()],
+                (Some(a), false) => usable[(a + usable.len() - 1) % usable.len()],
+            })
+        };
+        let mut out = None;
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowDown) { lit = step(lit, true); }
+            if i.key_pressed(egui::Key::ArrowUp) { lit = step(lit, false); }
+            if i.key_pressed(egui::Key::Enter) { out = lit.map(MenuOutcome::Pick); }
+            if i.key_pressed(egui::Key::Escape) { out = Some(MenuOutcome::Close); }
+        });
+        let mut y = panel.top() + 5.0;
+        for (n, item) in items.iter().enumerate() {
+            if item.label.is_empty() {
+                let my = (y + DIVIDER / 2.0).round() - 0.5;
+                ui.painter().line_segment([Pos2::new(panel.left() + 11.0, my), Pos2::new(panel.right() - 11.0, my)], Stroke::new(1.0, pal.line));
+                y += DIVIDER;
+                continue;
+            }
+            let r = Rect::from_min_size(Pos2::new(panel.left() + 5.0, y), Vec2::new(panel.width() - 10.0, ROW));
+            y += ROW;
+            let resp = ui.interact(r, uid(("menu-item", n)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.hovered() { lit = Some(n); }
+            let p = ui.painter();
+            if lit == Some(n) { p.rect_filled(r, 7, pal.hover); }
+            let mut x = r.left() + 10.0;
+            if let Some((icon, tint)) = item.icon {
+                let tile = Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0));
+                p.image(icon, tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
+                x += 26.0;
+            }
+            p.text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, item.label, t::regular(13.5), pal.text);
+            let right = Pos2::new(r.right() - 10.0, r.center().y);
+            if item.checked {
+                let c = right - Vec2::new(5.0, 0.0);
+                let s = Stroke::new(1.5, pal.text);
+                p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(-1.5, 3.0)], s);
+                p.line_segment([c + Vec2::new(-1.5, 3.0), c + Vec2::new(4.0, -3.5)], s);
+            } else if !item.key.is_empty() {
+                p.text(right, Align2::RIGHT_CENTER, item.key, t::regular(12.0), pal.dim);
+            }
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, item.checked, item.label));
+            if resp.clicked() { out = Some(MenuOutcome::Pick(n)); }
+        }
+        ui.data_mut(|d| match lit { Some(l) => { d.insert_temp(lit_id, l); } None => { d.remove::<usize>(lit_id); } });
+        if focused && out.is_none() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        (out, focused)
+    })
 }

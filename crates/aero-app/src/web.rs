@@ -51,6 +51,8 @@ pub enum WebEvent {
     Key(egui::Modifiers, egui::Key),
     /// WebView2 is missing or won't start; pages can't open.
     EngineMissing(String),
+    /// The page was zoomed to this percent (Ctrl + / Ctrl − / Ctrl+wheel, or by Aero).
+    Zoom(TabId, u32),
 }
 
 impl WebEvent {
@@ -58,7 +60,7 @@ impl WebEvent {
     pub fn tab(&self) -> Option<TabId> {
         use WebEvent::*;
         match self {
-            SearchSelection(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) => Some(*t),
+            SearchSelection(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) | Zoom(t, _) => Some(*t),
             History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) | AddExtension(tab) | LoginUsed(tab, _) => Some(*tab),
             Popup(t, ..) => Some(*t),
             Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
@@ -124,14 +126,20 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
         (true, false, 0x54) => Key::T,
         (true, false, 0x57) => Key::W,
         (true, false, 0x31..=0x39) => Key::from_name(&(vk - 0x30).to_string())?,
+        // Zoom: the engine would zoom by itself and not tell Aero.
+        (true, false, 0xBB | 0x6B) => Key::Plus,
+        (true, false, 0xBD | 0x6D) => Key::Minus,
+        (true, false, 0x30 | 0x60) => Key::Num0,
         _ => return None,
     };
     Some((egui::Modifiers { alt, ctrl, shift, mac_cmd: false, command: ctrl }, key))
 }
 
 /// Where Aero keeps its data: `%LOCALAPPDATA%\Aero`.
+
 pub fn data_dir() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Aero")
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Aero")
 }
 
 #[cfg(windows)]
@@ -341,6 +349,8 @@ mod imp {
         /// Tabs an extension opened to work in: drawn also while another tab shows.
         muted_tabs: HashSet<TabId>,
         kept: HashMap<TabId, TabId>,
+        /// Tabs of private windows: their pages keep nothing once closed (the engine's InPrivate mode).
+        private: HashSet<TabId>,
     }
 
     /// An extension's panel beside a page. It has to be told the engine's own number for the page's tab,
@@ -393,6 +403,7 @@ mod imp {
                 sides: HashMap::new(),
                 muted_tabs: HashSet::new(),
                 kept: HashMap::new(),
+                private: HashSet::new(),
             }
         }
 
@@ -472,7 +483,18 @@ mod imp {
                 }
                 Ok(())
             }));
-            if unsafe { env.CreateCoreWebView2Controller(HWND(self.parent as _), &handler) }.is_err() {
+            let hwnd = HWND(self.parent as _);
+            let made = if self.private.contains(&tab) {
+                // Never a normal page in a private window: if the engine can't, the tab stays empty.
+                env.cast::<ICoreWebView2Environment10>().and_then(|e| unsafe {
+                    let options = e.CreateCoreWebView2ControllerOptions()?;
+                    options.SetIsInPrivateModeEnabled(true)?;
+                    e.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &handler)
+                })
+            } else {
+                unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) }
+            };
+            if made.is_err() {
                 self.starting.remove(&tab);
             }
         }
@@ -488,7 +510,7 @@ mod imp {
             if let Err(e) = unsafe { wire(&self.shared, env, tab, &controller, &webview, self.sides.contains_key(&tab)) } {
                 eprintln!("aero: setting up a page failed: {e:?}");
             }
-            if !std::mem::replace(&mut self.extensions_set, true) {
+            if !self.private.contains(&tab) && !std::mem::replace(&mut self.extensions_set, true) {
                 let _ = unsafe { give_extensions(&self.shared, &webview) };
             }
             unsafe {
@@ -525,8 +547,14 @@ mod imp {
             if self.muted_tabs.contains(&tab) { self.mute(tab, true); }
         }
 
+        /// The tab's pages are private; call before its first page opens.
+        pub fn set_private(&mut self, tab: TabId) {
+            self.private.insert(tab);
+        }
+
         pub fn close(&mut self, tab: TabId) {
             self.pending.remove(&tab);
+            self.private.remove(&tab);
             self.muted_tabs.remove(&tab);
             self.kept.remove(&tab);
             if let Some(panel) = self.sides.remove(&tab) {
@@ -563,9 +591,9 @@ mod imp {
             self.sides.values().any(|s| s.page == page && s.path.is_empty())
         }
 
-        pub fn open_chat(&mut self, parent: isize, side: TabId, page: TabId) {
+        pub fn open_chat(&mut self, parent: isize, side: TabId, page: TabId, site: &str) {
             self.sides.insert(side, Side { page, path: String::new(), for_tab: false, found: true });
-            self.navigate(parent, side, "https://chatgpt.com/");
+            self.navigate(parent, side, site);
         }
 
         pub fn open_side(&mut self, parent: isize, side: TabId, page: TabId, ext: &crate::extensions::Side) {
@@ -861,8 +889,9 @@ mod imp {
                 self.hide_elements(tab, rest);
             } else if msg == "store:add" {
                 out.push(WebEvent::AddExtension(tab));
-            } else if let Some(pic) = msg.strip_prefix("account:") {
-                // Only Google's pages get this far (checked where messages arrive).
+            } else if let Some(pic) = msg.strip_prefix("account:").filter(|_| !self.private.contains(&tab)) {
+                // Only Google's pages get this far (checked where messages arrive). A private
+                // window's account isn't yours everywhere else.
                 if pic.is_empty() {
                     out.push(WebEvent::Account(None));
                 } else if pic.starts_with("https://lh3.googleusercontent.com/") && !pic.contains(|c: char| c.is_whitespace() || c == '"') {
@@ -1024,43 +1053,16 @@ mod imp {
             }
         }
 
-        pub fn site_control(&self, tab: TabId, origin: &str, option: usize) -> bool {
-            let Some(v) = self.views.get(&tab) else { return false };
+        /// Zooms the page to `percent`, and says where it is now. Read back rather than waited
+        /// for: the engine doesn't send `ZoomFactorChanged` for zooms asked of it.
+        pub fn zoom(&self, tab: TabId, percent: u32) -> Option<u32> {
+            let v = self.views.get(&tab)?;
+            let mut now = 0.0;
             unsafe {
-                let mut p = PWSTR::null();
-                if v.webview.Source(&mut p).is_err() || safe_origin(&take_pwstr(p)).as_deref() != Some(origin) { return false; }
-                if option == 5 {
-                    let args = serde_json::json!({"origin":origin, "storageTypes":"all"}).to_string();
-                    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
-                        if result.is_err() { crate::platform::message("Site data", "The site data could not be cleared."); }
-                        Ok(())
-                    }));
-                    return v.webview.CallDevToolsProtocolMethod(w!("Storage.clearDataForOrigin"), &HSTRING::from(args), &done).is_ok();
-                }
-                let Ok(profile) = v.webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile4>()) else { return false };
-                let kind = match option {
-                    1 => COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-                    2 => COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-                    3 => COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
-                    4 => COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-                    _ => return false,
-                };
-                let done = SetPermissionStateCompletedHandler::create(Box::new(|result| {
-                    if result.is_err() { crate::platform::message("Site permissions", "The permission could not be reset."); }
-                    Ok(())
-                }));
-                profile.SetPermissionState(kind, &HSTRING::from(origin), COREWEBVIEW2_PERMISSION_STATE_DEFAULT, &done).is_ok()
+                v.controller.SetZoomFactor(percent as f64 / 100.0).ok()?;
+                v.controller.ZoomFactor(&mut now).ok()?;
             }
-        }
-
-        pub fn zoom(&self, tab: TabId, factor: f64) {
-            if let Some(v) = self.views.get(&tab) {
-                let mut zoom = 1.0;
-                unsafe {
-                    let _ = v.controller.ZoomFactor(&mut zoom);
-                    let _ = v.controller.SetZoomFactor(if factor == 0.0 { 1.0 } else { (zoom * factor).clamp(0.25, 5.0) });
-                }
-            }
+            Some((now * 100.0).round() as u32)
         }
 
         pub fn reload(&mut self, tab: TabId) {
@@ -1414,7 +1416,13 @@ mod imp {
                 args.IsSuccess(&mut ok)?;
                 let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                 args.WebErrorStatus(&mut status)?;
-                s.note(Note::Finished(tab, ok.as_bool(), status));
+                // A page the site sent with an error code (Google's robot check is a 429) is
+                // still a page to show: only failures with no answer get Aero's error page.
+                let mut code = 0;
+                if let Ok(a2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = a2.HttpStatusCode(&mut code);
+                }
+                s.note(Note::Finished(tab, ok.as_bool() || code >= 400, status));
             }
             Ok(())
         }));
@@ -1577,6 +1585,17 @@ mod imp {
             w14.add_ServerCertificateErrorDetected(&h, &mut token)?;
         }
 
+        let s = shared.clone();
+        let h = ZoomFactorChangedEventHandler::create(Box::new(move |c, _| {
+            if let Some(c) = c {
+                let mut zoom = 1.0;
+                c.ZoomFactor(&mut zoom)?;
+                s.note(Note::App(WebEvent::Zoom(tab, (zoom * 100.0).round() as u32)));
+            }
+            Ok(())
+        }));
+        controller.add_ZoomFactorChanged(&h, &mut token)?;
+
         // Aero's shortcuts keep working while the page has the keyboard.
         let s = shared.clone();
         let h = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -1674,7 +1693,7 @@ mod imp_stub {
         pub fn side_key(&self, _on: bool) {}
         pub fn keep(&mut self, _tab: TabId, _: TabId) {}
         pub fn chat(&self, _: TabId) -> bool { false }
-        pub fn open_chat(&mut self, _: isize, _: TabId, _: TabId) {}
+        pub fn open_chat(&mut self, _: isize, _: TabId, _: TabId, _: &str) {}
         pub fn open_side(&mut self, _parent: isize, _side: TabId, _page: TabId, _ext: &crate::extensions::Side) {}
         pub fn events(&mut self) -> Vec<WebEvent> {
             Vec::new()
@@ -1686,8 +1705,10 @@ mod imp_stub {
         pub fn script(&self, _: TabId, _: &str) {}
         pub fn muted(&self, _: TabId) -> bool { false }
         pub fn mute(&self, _: TabId, _: bool) {}
-        pub fn site_control(&self, _: TabId, _: &str, _: usize) -> bool { false }
-        pub fn zoom(&self, _: TabId, _: f64) {}
+        pub fn zoom(&self, _: TabId, _: u32) -> Option<u32> {
+            None
+        }
+        pub fn set_private(&mut self, _: TabId) {}
         pub fn reload(&mut self, _tab: TabId) {}
         pub fn find(&mut self, _tab: TabId, _text: &str) {}
         pub fn find_next(&mut self, _tab: TabId, _forward: bool) {}
@@ -1720,6 +1741,7 @@ mod tests {
         assert_eq!(shortcut(0x33, true, false, false).map(|s| s.1), Some(egui::Key::Num3));
         assert_eq!(shortcut(0x27, false, false, true).map(|s| s.1), Some(egui::Key::ArrowRight));
         assert_eq!(shortcut(0x74, false, false, false).map(|s| s.1), Some(egui::Key::F5));
+        assert_eq!(shortcut(0xBB, true, false, false).map(|s| s.1), Some(egui::Key::Plus));
         assert!(shortcut(0x41, true, false, false).is_none()); // Ctrl+A stays with the page
         assert!(shortcut(0x54, false, false, false).is_none()); // typing "t"
     }
