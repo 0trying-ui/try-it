@@ -458,6 +458,9 @@ pub fn take_place(_hwnd: isize, _other: isize) {}
 #[cfg(windows)]
 pub struct OnlyAero(std::sync::atomic::AtomicPtr<std::ffi::c_void>);
 
+/// Set when Aero starts and when a second Aero hands it links (in `open.txt`): open them.
+pub static OPEN_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Aero's main window, for when a second Aero asks to see it.
 #[cfg(windows)]
 pub static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -486,6 +489,7 @@ impl OnlyAero {
             let show = show as isize;
             std::thread::spawn(move || {
                 while WaitForSingleObject(show as _, INFINITE) == WAIT_OBJECT_0 {
+                    OPEN_ASKED.store(true, Relaxed);
                     let window = MAIN_WINDOW.load(Relaxed);
                     if IsIconic(window as _) != 0 {
                         ShowWindowAsync(window as _, SW_RESTORE);

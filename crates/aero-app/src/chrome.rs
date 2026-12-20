@@ -1013,7 +1013,8 @@ pub enum Welcome {
 
 /// The first start's greeting: search engine, ad blocking and memory, then "Start browsing".
 /// Changes to `s` are kept only on Start.
-pub fn welcome_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings) -> (Option<Welcome>, bool) {
+/// `make_default`: whether "Start browsing" also asks Windows to make Aero the default browser.
+pub fn welcome_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, make_default: &mut bool) -> (Option<Welcome>, bool) {
     let (click, esc, focused) = panel_with(ctx, "Welcome to Aero", toolbar, work_area, WELCOME_W, 640.0, true, |ui, pal| {
         let mut click = None;
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -1035,6 +1036,9 @@ pub fn welcome_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>
         segmented(ui, pal, &mut s.search, &names, true, false);
         heading(ui, "Browsing");
         switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
+        if cfg!(windows) {
+            switch(ui, pal, make_default, "Make Aero my default browser");
+        }
         switch(ui, pal, &mut s.low_memory, "Use less memory");
         ui.label(egui::RichText::new("Hidden tabs let go sooner. From the next start.").font(t::regular(12.5)).color(pal.dim));
         heading(ui, "Your account");

@@ -58,6 +58,8 @@ struct Aero {
     welcome: Option<Settings>,
     /// The greeting's window has lost winit's sliver of frame.
     welcome_styled: bool,
+    /// The greeting's "Make Aero my default browser".
+    make_default: bool,
     extensions: Vec<Extension>,
     /// The extension that has a side panel, and its picture.
     side: Option<(extensions::Side, Option<egui::TextureHandle>)>,
@@ -408,6 +410,7 @@ impl Aero {
         Self {
             welcome: first_start.then(|| settings.clone()),
             welcome_styled: false,
+            make_default: true,
             win,
             next_window: others.len() as u64 + 1,
             others,
@@ -997,7 +1000,7 @@ impl Aero {
             // Centred under the block rather than at its right end.
             let toolbar = Rect::from_center_size(toolbar.center(), Vec2::new(chrome::WELCOME_W, toolbar.height()));
             let Some(draft) = self.welcome.as_mut() else { return self.close_settings() };
-            let (click, _) = chrome::welcome_panel(ctx, toolbar, work_area, draft);
+            let (click, _) = chrome::welcome_panel(ctx, toolbar, work_area, draft, &mut self.make_default);
             // winit leaves a sliver of frame round the window; take it away once.
             if !self.welcome_styled {
                 let hwnd = platform::window_titled("Welcome to Aero");
@@ -1025,6 +1028,11 @@ impl Aero {
                 platform::to_front(self.win.hwnd);
                 if matches!(click, Some(chrome::Welcome::Login)) {
                     self.apply(ctx, Action::Login);
+                }
+                // Last, so Windows' Default apps page opens on top of Aero.
+                #[cfg(windows)]
+                if self.make_default && matches!(click, Some(chrome::Welcome::Start | chrome::Welcome::Login)) {
+                    install::make_default();
                 }
             }
             return;
@@ -2042,6 +2050,21 @@ fn save_tabs(path: &std::path::Path, text: String, saved: &mut String) -> std::i
 
 #[cfg(test)]
 #[test]
+fn only_links_and_page_files_are_opened() {
+    assert_eq!(link_from_arg("https://example.com/a").as_deref(), Some("https://example.com/a"));
+    assert_eq!(link_from_arg("HTTP://x.org").as_deref(), Some("HTTP://x.org"));
+    assert_eq!(link_from_arg("--demo"), None);
+    assert_eq!(link_from_arg("javascript:alert(1)"), None);
+    assert_eq!(link_from_arg("missing-file.html"), None);
+    let page = std::env::temp_dir().join(format!("aero-link-test-{}.html", std::process::id()));
+    std::fs::write(&page, "<p>hi</p>").unwrap();
+    let link = link_from_arg(&page.display().to_string()).unwrap();
+    let _ = std::fs::remove_file(&page);
+    assert!(link.starts_with("file:///") && !link.contains('\\') && !link.contains('?'), "{link}");
+}
+
+#[cfg(test)]
+#[test]
 fn empty_session_replaces_previous_tabs() -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("aero-session-test-{}.txt", std::process::id()));
     let mut saved = String::from("https://example.com/\tExample\n");
@@ -2252,6 +2275,16 @@ impl eframe::App for Aero {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Links Windows handed to Aero (it's the default browser), at start or via a second Aero.
+        if platform::OPEN_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let file = web::data_dir().join("open.txt");
+            let links = std::fs::read_to_string(&file).unwrap_or_default();
+            let _ = std::fs::remove_file(&file);
+            for url in links.lines().filter(|l| !l.is_empty()) {
+                let id = self.win.tabs.open(NEW_TAB_TITLE, "");
+                self.open(id, url);
+            }
+        }
         self.inbox = self.web.events();
         let front = self.windows().find(|w| platform::is_foreground(w.hwnd)).or(self.windows().find(|w| w.number == self.front)).map_or(0, |w| w.number);
         self.front = front;
@@ -2620,6 +2653,18 @@ impl Aero {
 }
 
 #[cfg(windows)]
+/// A web address or a page file Aero was started with; anything else is ignored.
+fn link_from_arg(arg: &str) -> Option<String> {
+    let lower = arg.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(arg.to_owned())
+    } else if !arg.starts_with("--") && (lower.ends_with(".html") || lower.ends_with(".htm")) && std::path::Path::new(arg).is_file() {
+        std::fs::canonicalize(arg).ok().map(|p| format!("file:///{}", p.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/")))
+    } else {
+        None
+    }
+}
+
 static ONLY: std::sync::OnceLock<platform::OnlyAero> = std::sync::OnceLock::new();
 
 /// From here on another Aero may start.
@@ -2658,6 +2703,13 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     let demo = std::env::args().any(|a| a == "--demo");
+    // Links and pages Windows asks Aero to open, kept for whichever Aero is running to open.
+    let links: String = std::env::args().skip(1).filter_map(|a| link_from_arg(&a)).map(|l| l + "\n").collect();
+    if !links.is_empty() {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(web::data_dir());
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(web::data_dir().join("open.txt")).and_then(|mut f| f.write_all(links.as_bytes()));
+    }
     #[cfg(windows)]
     if !demo {
         let Some(only) = platform::OnlyAero::claim(&web::data_dir()) else { return Ok(()) };

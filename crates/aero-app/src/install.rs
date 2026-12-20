@@ -136,6 +136,10 @@ fn uninstall() -> i32 {
     unsafe {
         use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr());
+        for key in BROWSER_KEYS {
+            RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr());
+        }
+        windows_sys::Win32::System::Registry::RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(r"Software\RegisteredApplications").as_ptr(), wide("Aero").as_ptr());
     }
     let data = crate::web::data_dir();
     if wipe {
@@ -246,6 +250,56 @@ fn register(exe: &Path, dir: &Path) -> Result<(), u32> {
         }
     }
     Ok(())
+}
+
+/// Where Windows looks for Aero as a browser (all per user, no admin).
+const BROWSER_KEYS: [&str; 3] = [r"Software\Clients\StartMenuInternet\Aero", r"Software\Classes\AeroURL", r"Software\Classes\AeroHTML"];
+
+/// Tells Windows that Aero is a browser, then opens Windows' Default apps page at Aero: Windows
+/// lets only you make a browser the default, with one click there.
+pub fn make_default() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.display().to_string();
+    let open = format!("\"{exe}\" \"%1\"");
+    let caps = format!(r"{}\Capabilities", BROWSER_KEYS[0]);
+    let values = [
+        (BROWSER_KEYS[0].to_owned(), "", "Aero".to_owned()),
+        (format!(r"{}\shell\open\command", BROWSER_KEYS[0]), "", format!("\"{exe}\"")),
+        (caps.clone(), "ApplicationName", "Aero".to_owned()),
+        (caps.clone(), "ApplicationDescription", "A light, fast web browser".to_owned()),
+        (caps.clone(), "ApplicationIcon", format!("{exe},0")),
+        (format!(r"{caps}\URLAssociations"), "http", "AeroURL".to_owned()),
+        (format!(r"{caps}\URLAssociations"), "https", "AeroURL".to_owned()),
+        (format!(r"{caps}\FileAssociations"), ".html", "AeroHTML".to_owned()),
+        (format!(r"{caps}\FileAssociations"), ".htm", "AeroHTML".to_owned()),
+        (BROWSER_KEYS[1].to_owned(), "", "Aero link".to_owned()),
+        (BROWSER_KEYS[1].to_owned(), "URL Protocol", String::new()),
+        (format!(r"{}\shell\open\command", BROWSER_KEYS[1]), "", open.clone()),
+        (BROWSER_KEYS[2].to_owned(), "", "Aero page".to_owned()),
+        (format!(r"{}\shell\open\command", BROWSER_KEYS[2]), "", open),
+        (r"Software\RegisteredApplications".to_owned(), "Aero", caps),
+    ];
+    for (key, name, value) in &values {
+        set_string(key, name, value);
+    }
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+    }
+    let explorer = std::env::var_os("SystemRoot").map_or(PathBuf::from("explorer.exe"), |r| Path::new(&r).join("explorer.exe"));
+    let _ = Command::new(explorer).arg("ms-settings:defaultapps?registeredAppUser=Aero").spawn();
+}
+
+fn set_string(key: &str, name: &str, value: &str) {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
+    let mut k = std::ptr::null_mut();
+    unsafe {
+        if RegCreateKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, std::ptr::null(), &mut k, std::ptr::null_mut()) == 0 {
+            let v = wide(value);
+            RegSetValueExW(k, wide(name).as_ptr(), 0, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32);
+            RegCloseKey(k);
+        }
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
