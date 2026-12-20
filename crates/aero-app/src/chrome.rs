@@ -849,7 +849,11 @@ fn panel_with<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Opt
         .with_always_on_top();
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
         let pal = t::Palette::for_theme(ctx.theme());
-        ui.painter().rect(ui.max_rect().shrink(0.5), 16, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
+        // Settings is frosted glass where Windows has it (design A of settings-apple-variants.png),
+        // with Windows' own 8 px corners so no Mica shows outside the painted ones.
+        let glass = title == SETTINGS_TITLE && crate::platform::glass_panel(title, t::luminance(pal.row) < 0.4);
+        let (fill, corner) = if glass { (pal.row.gamma_multiply(0.72), 8) } else { (pal.row, 16) };
+        ui.painter().rect(ui.max_rect().shrink(0.5), corner, fill, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
 
         let v = ui.visuals_mut();
@@ -887,10 +891,12 @@ fn panel_with<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Opt
 /// Aero's settings. Changes to `s` show at once.
 /// `picture` is the least darkening yours needs, if you have one.
 /// Returns what was clicked, and whether the panel has the keyboard.
+const SETTINGS_TITLE: &str = "Aero settings";
+
 pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
     let least = picture.unwrap_or(0.0);
     let picture = picture.is_some();
-    let (click, esc, focused) = panel(ctx, "Aero settings", toolbar, work_area, 560.0, true, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, SETTINGS_TITLE, toolbar, work_area, 560.0, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
         // A small grey heading above its controls.
@@ -918,16 +924,13 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
             });
         });
         let names = ["Appearance", "Browsing", "Privacy"];
-        segmented(ui, pal, &mut category, &names, false);
+        segmented(ui, pal, &mut category, &names, true, true);
         ui.data_mut(|d| d.insert_temp(key, category));
-        ui.add_space(2.0);
-        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().hline(r.x_range().expand(18.0), r.center().y, Stroke::new(1.0, pal.line));
         match category {
             0 => {
                 section(ui, "Theme");
                 let mut theme = Appearance::OPTIONS.iter().position(|(m, _)| *m == s.appearance).unwrap_or(0);
-                segmented(ui, pal, &mut theme, &Appearance::OPTIONS.map(|(_, l)| l), true);
+                segmented(ui, pal, &mut theme, &Appearance::OPTIONS.map(|(_, l)| l), true, false);
                 if Appearance::OPTIONS[theme].0 != s.appearance {
                     s.appearance = Appearance::OPTIONS[theme].0;
                     // Spreads out from where you pressed, unless motion is off.
@@ -937,9 +940,12 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
                         ui.ctx().set_theme(to);
                     }
                 }
-                ui.add_space(2.0);
-                switch(ui, pal, &mut s.page_colors, "Row takes the page's colour");
-                switch(ui, pal, &mut s.animations, "Smooth window motion");
+                section(ui, "Look");
+                card(ui, pal, |ui| {
+                    switch(ui, pal, &mut s.page_colors, "Row takes the page's colour");
+                    hairline(ui, pal);
+                    switch(ui, pal, &mut s.animations, "Smooth window motion");
+                });
                 section(ui, "Background picture");
                 ui.horizontal(|ui| {
                     if ui.button(text(if picture { "Change…" } else { "Choose…" })).clicked() {
@@ -957,19 +963,33 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
             1 => {
                 section(ui, "Search engine");
                 let names: Vec<&str> = SEARCH.iter().map(|(n, _)| *n).collect();
-                segmented(ui, pal, &mut s.search, &names, true);
+                segmented(ui, pal, &mut s.search, &names, true, false);
                 section(ui, "Tabs");
-                switch(ui, pal, &mut s.restore, "Open last time's tabs");
-                let shown = format!("{:.0} px", s.side_w);
-                slider(ui, "Side panel width", &mut s.side_w, SIDE_W, shown);
+                card(ui, pal, |ui| {
+                    switch(ui, pal, &mut s.restore, "Open last time's tabs");
+                    hairline(ui, pal);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(40.0);
+                        ui.label(text("Side panel width"));
+                        let w = ui.available_width() - 56.0;
+                        track_slider(ui, pal, "Side panel width", &mut s.side_w, SIDE_W, w);
+                        let shown = format!("{:.0} px", s.side_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text(&shown).color(pal.glyph)));
+                    });
+                });
                 section(ui, "Memory");
-                switch(ui, pal, &mut s.low_memory, "Use less memory");
+                card(ui, pal, |ui| switch(ui, pal, &mut s.low_memory, "Use less memory"));
                 ui.label(text("Hidden tabs let go sooner. From the next start.").font(t::regular(12.5)).color(pal.dim));
             }
             _ => {
-                switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
-                switch(ui, pal, &mut s.save_logins, "Offer to save passwords");
-                switch(ui, pal, &mut s.remember_sites, "Remember pages for history");
+                section(ui, "Privacy");
+                card(ui, pal, |ui| {
+                    switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
+                    hairline(ui, pal);
+                    switch(ui, pal, &mut s.save_logins, "Offer to save passwords");
+                    hairline(ui, pal);
+                    switch(ui, pal, &mut s.remember_sites, "Remember pages for history");
+                });
                 ui.add_space(2.0);
                 if ui.button(text("Clear history…")).clicked() {
                     click = Some(Setting::ClearHistory);
@@ -1012,7 +1032,7 @@ pub fn welcome_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>
         });
         heading(ui, "Search engine");
         let names: Vec<&str> = SEARCH.iter().map(|(n, _)| *n).collect();
-        segmented(ui, pal, &mut s.search, &names, true);
+        segmented(ui, pal, &mut s.search, &names, true, false);
         heading(ui, "Browsing");
         switch(ui, pal, &mut s.block_ads, "Block ads and trackers");
         switch(ui, pal, &mut s.low_memory, "Use less memory");
@@ -1055,7 +1075,8 @@ pub const WELCOME_W: f32 = 440.0;
 
 /// A row of choices; the picked one is lighter. `boxed` puts them in a tray (for values) rather
 /// than leaving them loose (for pages).
-fn segmented(ui: &mut Ui, pal: &t::Palette, picked: &mut usize, names: &[&str], boxed: bool) {
+/// `wide`: the names share the whole width equally.
+fn segmented(ui: &mut Ui, pal: &t::Palette, picked: &mut usize, names: &[&str], boxed: bool, wide: bool) {
     let frame = if boxed { egui::Frame::NONE.fill(pal.tile).corner_radius(9).inner_margin(3) } else { egui::Frame::NONE };
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1064,11 +1085,12 @@ fn segmented(ui: &mut Ui, pal: &t::Palette, picked: &mut usize, names: &[&str], 
             // from the old pick to the new one.
             let behind = ui.painter().add(egui::Shape::Noop);
             let mut picked_rect = None;
+            let each = if wide { (ui.available_width() - 2.0 * (names.len() as f32 - 1.0)) / names.len() as f32 } else { 0.0 };
             for (i, name) in names.iter().enumerate() {
                 let on = *picked == i;
                 let label = egui::RichText::new(*name).font(t::regular(13.0)).color(if on { pal.text } else { pal.dim });
                 // Framed for its padding, but see-through: the sliding highlight is the only fill.
-                let b = egui::Button::new(label).corner_radius(7).frame_when_inactive(false).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+                let b = egui::Button::new(label).corner_radius(7).frame_when_inactive(false).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(Vec2::new(each, 0.0));
                 let r = ui.add(b);
                 if r.clicked() {
                     *picked = i;
@@ -1129,7 +1151,9 @@ fn track_slider(ui: &mut Ui, pal: &t::Palette, name: &str, value: &mut f32, rang
 
 /// An on/off switch with its words on the left, across the whole width.
 fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
-    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    // 28 high, or a card's row height.
+    let h = ui.spacing().interact_size.y.max(28.0);
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -1145,6 +1169,21 @@ fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
     }
     let knob = Pos2::new(egui::lerp(track.left() + 9.0..=track.right() - 9.0, k), track.center().y);
     p.circle_filled(knob, 6.0, lerp_color(pal.dim, pal.row, k));
+}
+
+/// Rows grouped on one soft rounded card, 40 high, a [`hairline`] between them.
+fn card<R>(ui: &mut Ui, pal: &t::Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::NONE.fill(pal.tile).corner_radius(11).inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = 40.0;
+        add(ui)
+    }).inner
+}
+
+fn hairline(ui: &mut Ui, pal: &t::Palette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    // pal.line is lost on a card's own grey.
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.dim.gamma_multiply(0.25)));
 }
 
 /// 0 → 1, slow at both ends; clamped.

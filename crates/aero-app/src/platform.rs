@@ -91,6 +91,42 @@ pub fn glass_tone(hwnd: isize, dark: bool) {
 #[cfg(not(windows))]
 pub fn glass_tone(_hwnd: isize, _dark: bool) {}
 
+/// Frosted glass (Windows' Mica) behind one of Aero's small windows, found by its title among
+/// this thread's windows, in the dark or light tone. False where Windows has no Mica.
+#[cfg(windows)]
+pub fn glass_panel(title: &str, dark: bool) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};
+    thread_local!(static DONE: std::cell::RefCell<std::collections::HashMap<isize, (bool, bool)>> = Default::default());
+    struct Find(Vec<u16>, HWND);
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
+        let find = unsafe { &mut *(l as *mut Find) };
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
+        if buf[..n] == find.0[..] { find.1 = h; 0 } else { 1 }
+    }
+    let mut find = Find(title.encode_utf16().collect(), std::ptr::null_mut());
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut find as *mut Find as LPARAM) };
+    let hwnd = find.1;
+    if hwnd.is_null() {
+        return false;
+    }
+    let set = |attr: u32, value: u32| unsafe { DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4) >= 0 };
+    let ok = match DONE.with_borrow(|d| d.get(&(hwnd as isize)).copied()) {
+        Some((ok, was)) if was == dark => return ok,
+        Some((ok, _)) => ok,
+        // Windows rounds it (8 px) and draws Mica behind it; no border line of its own.
+        None => { set(33, 2); set(34, 0xFFFF_FFFE); set(38, 2) }
+    };
+    set(20, dark as u32);
+    DONE.with_borrow_mut(|d| d.insert(hwnd as isize, (ok, dark)));
+    ok
+}
+#[cfg(not(windows))]
+pub fn glass_panel(_title: &str, _dark: bool) -> bool { false }
+
 /// Whether the page window's row is glass (set by `style_window`).
 pub static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn glass() -> bool {
