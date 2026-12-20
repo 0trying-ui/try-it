@@ -228,6 +228,21 @@ pub fn window_titled(_title: &str) -> isize {
     0
 }
 
+/// Makes Aero's small window `title` belong to `owner`: it stays just above it, hides when it's
+/// minimized, and never covers other apps. Done once per window.
+#[cfg(windows)]
+pub fn own(title: &str, owner: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_HWNDPARENT};
+    thread_local!(static DONE: std::cell::RefCell<std::collections::HashSet<isize>> = Default::default());
+    let h = window_titled(title);
+    if h != 0 && owner != 0 && DONE.with_borrow_mut(|d| d.insert(h)) {
+        unsafe { SetWindowLongPtrW(h as _, GWLP_HWNDPARENT, owner) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn own(_title: &str, _owner: isize) {}
+
 /// Whether the window is on the screen, not minimized.
 #[cfg(windows)]
 pub fn is_showing(hwnd: isize) -> bool {

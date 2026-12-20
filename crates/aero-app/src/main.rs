@@ -98,6 +98,55 @@ struct Aero {
     site_icons: HashMap<String, Option<egui::TextureHandle>>,
 }
 
+/// Address commands: type ">" in the search bar or the address and these show under it.
+/// Name, key, and whether it needs a page open.
+const COMMANDS: [(&str, &str, bool); 16] = [
+    ("Split view", "Ctrl+\\", true),
+    ("Reading mode", "Ctrl+Shift+R", true),
+    ("Hide a box", "Ctrl+Shift+H", true),
+    ("Floating video", "Ctrl+Shift+P", true),
+    ("Find in page", "Ctrl+F", true),
+    ("Bookmark this page", "Ctrl+D", true),
+    ("Print", "Ctrl+P", true),
+    ("Zoom in", "Ctrl +", true),
+    ("Zoom out", "Ctrl −", true),
+    ("Reset zoom", "Ctrl+0", true),
+    ("Reopen closed tab", "Ctrl+Shift+T", false),
+    ("History", "Ctrl+H", false),
+    ("Downloads", "Ctrl+J", false),
+    ("New window", "Ctrl+N", false),
+    ("New private window", "Ctrl+Shift+N", false),
+    ("Settings", "", false),
+];
+
+fn command_action(name: &str) -> Option<Action> {
+    Some(match name {
+        "Split view" => Action::Split,
+        "Reading mode" => Action::Reading,
+        "Hide a box" => Action::HideBox,
+        "Floating video" => Action::FloatVideo,
+        "Find in page" => Action::Find,
+        "Bookmark this page" => Action::Bookmark,
+        "Print" => Action::Print,
+        "Zoom in" => Action::Zoom(1),
+        "Zoom out" => Action::Zoom(-1),
+        "Reset zoom" => Action::Zoom(0),
+        "Reopen closed tab" => Action::ReopenTab,
+        "History" => Action::History,
+        "Downloads" => Action::Downloads,
+        "New window" => Action::NewWindow,
+        "New private window" => Action::NewPrivateWindow,
+        "Settings" => Action::Settings,
+        _ => return None,
+    })
+}
+
+/// The commands matching what's typed after ">" (every word somewhere in the name), in list order.
+fn find_commands(typed: &str, page: bool) -> Vec<(&'static str, &'static str)> {
+    let words: Vec<String> = typed.split_whitespace().map(str::to_lowercase).collect();
+    COMMANDS.iter().filter(|c| page || !c.2).filter(|c| words.iter().all(|w| c.0.to_lowercase().contains(w.as_str()))).map(|c| (c.0, c.1)).collect()
+}
+
 /// History under the search bar (or the address), while it's open.
 #[derive(Default)]
 struct Suggest {
@@ -140,6 +189,11 @@ struct Win {
     focus_input: bool,
     /// Finding in this tab's page: the selected match and how many. `input` holds the text.
     find: Option<(TabId, i32, i32)>,
+    /// Split view: two tabs side by side, and the left one's share of the width. Shown while one
+    /// of them is the active tab.
+    split: Option<(TabId, TabId, f32)>,
+    /// The split half whose address pill was clicked: it becomes the active tab.
+    split_pick: Option<TabId>,
     offer: Option<Offer>,
     /// "Import from Firefox…" was picked; done next frame, once the list is gone.
     import: bool,
@@ -198,6 +252,8 @@ impl Win {
             fullscreen: None,
             inset_tab: None,
             focus_input: !page,
+            split: None,
+            split_pick: None,
             find: None,
             offer: None,
             import: false,
@@ -282,6 +338,9 @@ struct PageInfo {
     zoom: u32,
     zoom_at: Option<Instant>,
     zoom_expect: Option<u32>,
+    /// The page holds an article (reading mode can show it), and whether reading mode is on.
+    article: bool,
+    reading: bool,
 }
 
 impl PageInfo {
@@ -732,10 +791,63 @@ impl Aero {
             Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
             Action::Forward => active.into_iter().for_each(|t| self.web.forward(t)),
             Action::Reload => active.into_iter().for_each(|t| self.web.reload(t)),
+            Action::Reading => {
+                if let Some(tab) = active.filter(|_| self.win.layout_page) {
+                    let dark = ctx.theme() == egui::Theme::Dark;
+                    let sans = "'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif";
+                    let (bg, fg, dim, font) = match self.settings.reading {
+                        0 => ("#f6f1e7", "#2b2620", "#8a8170", "Georgia,'Times New Roman',serif"),
+                        1 if dark => ("#1b1c1f", "#e6e6e8", "#8a8c93", sans),
+                        1 => ("#f4f4f5", "#1d1d1f", "#6e6e73", sans),
+                        _ => ("#ffffff", "#111111", "#888888", sans),
+                    };
+                    self.web.read(tab, &format!("{{\"bg\":\"{bg}\",\"fg\":\"{fg}\",\"dim\":\"{dim}\",\"font\":\"{font}\"}}"));
+                }
+            }
+            Action::Split => {
+                let Some(here) = active.filter(|_| self.win.layout_page) else { return };
+                if self.win.split.is_some_and(|(a, b, _)| a == here || b == here) {
+                    self.win.split = None;
+                    return;
+                }
+                // Next to the tab on its right with a page, else on its left; with none, the same page twice.
+                let tabs = self.win.tabs.tabs();
+                let at = tabs.iter().position(|t| t.id == here).unwrap_or(0);
+                let partner = tabs[at + 1..].iter().chain(tabs[..at].iter().rev()).find(|t| !t.url.is_empty()).map(|t| t.id);
+                let partner = match partner {
+                    Some(p) => p,
+                    None => {
+                        let url = tabs[at].url.clone();
+                        let id = self.win.tabs.open(&address::display_parts(&url).0, "");
+                        self.open(id, &url);
+                        self.win.tabs.activate(here);
+                        id
+                    }
+                };
+                self.win.split = Some((here, partner, 0.5));
+            }
+            Action::FloatVideo => active.into_iter().for_each(|t| self.web.float_video(t)),
+            Action::HideBox => {
+                if let Some(tab) = active.filter(|_| self.win.layout_page) {
+                    self.web.focus(tab);
+                    self.web.pick_hide(tab);
+                }
+            }
             Action::ToggleBlocking => {
                 if let Some(tab) = self.win.tabs.active() {
                     let (id, url) = (tab.id, tab.url.clone());
                     self.web.toggle_blocking(id, &url);
+                }
+            }
+            Action::Go(text) if text.trim_start().starts_with('>') => {
+                self.win.suggest = Suggest::default();
+                self.win.input.clear();
+                let typed = text.trim_start()[1..].trim();
+                // The exact name (a picked row) first, else the first that matches.
+                let name = COMMANDS.iter().find(|c| c.0 == typed).map(|c| c.0)
+                    .or_else(|| find_commands(typed, self.win.layout_page).first().map(|c| c.0));
+                if let Some(action) = name.and_then(command_action) {
+                    self.apply(ctx, action);
                 }
             }
             Action::Go(text) => {
@@ -802,7 +914,8 @@ impl Aero {
             }
             if let Some(n) = s.selected.filter(|n| *n <= last) {
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
-                    actions.push(Action::OpenUrl(s.urls[n].clone(), false));
+                    let url = s.urls[n].clone();
+                    actions.push(if url.starts_with('>') { Action::Go(url) } else { Action::OpenUrl(url, false) });
                 }
                 if i.consume_key(Modifiers::SHIFT, Key::Delete) {
                     forget = Some(s.urls[n].clone());
@@ -840,6 +953,29 @@ impl Aero {
             return;
         };
         let query = if s.typed { self.win.input.trim().to_owned() } else { String::new() };
+        // ">": Aero's commands instead of history; the row's "address" is ">" and its name.
+        if let Some(typed) = query.strip_prefix('>') {
+            let cmds = find_commands(typed, self.win.layout_page);
+            let rows: Vec<chrome::Suggestion> = cmds.iter().map(|(name, key)| chrome::Suggestion {
+                title: name.to_string(), host: String::new(), when: key.to_string(), icon: None, bookmark: false, command: true,
+            }).collect();
+            let s = &mut self.win.suggest;
+            s.urls = cmds.iter().map(|c| format!(">{}", c.0)).collect();
+            s.selected = s.selected.filter(|n| *n < s.urls.len()).or(Some(0).filter(|_| !s.urls.is_empty()));
+            if rows.is_empty() { return; }
+            let width = anchor.width().clamp(300.0, 380.0).min(inner.width() - 16.0);
+            let left = anchor.left().min(inner.width() - width - 8.0).max(8.0);
+            let at = inner.min + Vec2::new(left, anchor.bottom() + 6.0);
+            let (pick, focused) = chrome::suggestions(ctx, at, width, &rows, s.selected, shown);
+            s.list_focused = focused;
+            if let Some(chrome::SuggestPick::Open(i, _)) = pick {
+                let go = s.urls[i].clone();
+                self.apply(ctx, Action::Go(go));
+                platform::to_front(self.win.hwnd);
+            }
+            if shown < 1.0 { ctx.request_repaint(); }
+            return;
+        }
         let mut found: Vec<(String, String, String, bool)> = Vec::new(); // address, title, when, bookmark
         if !query.is_empty() {
             let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -862,6 +998,7 @@ impl Aero {
             when: when.clone(),
             icon: self.site_icon(ctx, url),
             bookmark: *bookmark,
+            command: false,
         }).collect();
         let s = &mut self.win.suggest;
         s.urls = found.into_iter().map(|f| f.0).collect();
@@ -1210,7 +1347,11 @@ impl Aero {
             MenuKind::Address => {
                 let mut v = vec![item("Copy address", ""), item("Paste and go", ""), item("", "")];
                 v.push(item(if bookmarked { "Remove bookmark" } else { "Bookmark this page" }, "Ctrl+D"));
-                v.extend([item(if muted { "Unmute tab" } else { "Mute tab" }, ""), item("Print…", "Ctrl+P"), item("", ""), item("New private window", "Ctrl+Shift+N")]);
+                v.extend([item(if muted { "Unmute tab" } else { "Mute tab" }, ""), item("Print…", "Ctrl+P"), item("Hide a box…", "Ctrl+Shift+H")]);
+                if self.web.hidden_count(&self.win.tabs.active().unwrap().url) > 0 {
+                    v.push(item("Show hidden boxes", ""));
+                }
+                v.extend([item("", ""), item("New private window", "Ctrl+Shift+N")]);
                 v
             }
             MenuKind::Panel => {
@@ -1241,6 +1382,11 @@ impl Aero {
                     "Bookmark this page" | "Remove bookmark" => self.apply(ctx, Action::Bookmark),
                     "Mute tab" | "Unmute tab" => self.web.mute(id, !muted),
                     "Print…" => self.apply(ctx, Action::Print),
+                    "Hide a box…" => self.apply(ctx, Action::HideBox),
+                    "Show hidden boxes" => {
+                        let url = self.win.tabs.active().unwrap().url.clone();
+                        self.web.show_hidden(id, &url);
+                    }
                     "New private window" => self.apply(ctx, Action::NewPrivateWindow),
                     "ChatGPT" | "Claude" => {
                         let claude = labels[n] == "Claude";
@@ -1431,6 +1577,9 @@ impl Aero {
         }
         self.web.close(id);
         self.side_color.remove(&id);
+        if self.win.split.is_some_and(|(a, b, _)| a == id || b == id) {
+            self.win.split = None;
+        }
         if let Some((side, _)) = self.sides.remove(&id) {
             self.web.close(side);
         }
@@ -1598,6 +1747,10 @@ impl Aero {
                 if on && self.win.find.is_some_and(|f| f.0 == tab) {
                     self.stop_finding();
                 }
+                if on {
+                    let page = self.pages.entry(tab).or_default();
+                    (page.article, page.reading) = (false, false); // a new page says again
+                }
                 if !on {
                     self.tidy_at = Some(Instant::now() + TIDY_AFTER);
                 }
@@ -1666,6 +1819,12 @@ impl Aero {
                 let url = format!("{}{}", SEARCH[self.settings.search].1, address::encode(&query));
                 let id = self.win.tabs.open_new_tab();
                 self.open(id, &url);
+            }
+            WebEvent::Article(id) => self.pages.entry(id).or_default().article = true,
+            WebEvent::Reading(id, on) => self.pages.entry(id).or_default().reading = on,
+            WebEvent::BackToTab(id) => {
+                self.apply(ctx, Action::ActivateTab(id));
+                platform::to_front(self.win.hwnd);
             }
             WebEvent::Video(id, full) => {
                 if full && self.win.tabs.is_active(id) && self.win.fullscreen.is_none() {
@@ -2275,6 +2434,10 @@ impl eframe::App for Aero {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(id) = self.win.split_pick.take() {
+            self.apply(&ctx, Action::ActivateTab(id));
+            platform::to_front(self.win.hwnd);
+        }
         // Links Windows handed to Aero (it's the default browser), at start or via a second Aero.
         if platform::OPEN_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let file = web::data_dir().join("open.txt");
@@ -2495,6 +2658,7 @@ impl Aero {
                 _ => ("ChatGPT", Some(gpt_icon), panel_open),
             }),
             zoom: (page.map_or(100, PageInfo::zoom), zoom_fresh),
+            reader: active.as_ref().and_then(|(id, _)| self.pages.get(id)).filter(|p| p.article || p.reading).map(|p| p.reading),
             bookmarked: active.as_ref().filter(|(_, url)| url.starts_with("http")).map(|(_, url)| self.bookmarks.has(url)),
             bookmarks: &self.bookmarks.list,
             bookmarks_h: self.win.bookmarks_h,
@@ -2622,6 +2786,48 @@ impl Aero {
                 Some((*side, PxRect { x: panel.x + (panel.w as f32 * slide).round() as i32, ..panel }))
             });
             if edge_let_go { self.save_settings(); }
+            // Split view: the active tab on its side, its partner beside it, a bar between to drag.
+            let shown_split = self.win.split.filter(|_| side.is_none() && page_open && !minimized && self.win.fullscreen.is_none())
+                .filter(|(a, b, _)| self.win.tabs.tabs().iter().any(|t| t.id == *a) && self.win.tabs.tabs().iter().any(|t| t.id == *b))
+                .and_then(|(a, b, share)| active.filter(|(id, _)| *id == a || *id == b).map(|(id, _)| (a, b, share, id)));
+            let mut side = side;
+            let mut pill_pick = None;
+            if let Some((a, b, share, here)) = shown_split {
+                let scale = ctx.pixels_per_point();
+                let gap = (theme::SIDE_EDGE * scale).round() as i32;
+                let left_w = ((page.w - gap) as f32 * share).round() as i32;
+                let left = PxRect { w: left_w, ..page };
+                let right = PxRect { x: page.x + left_w + gap, w: page.w - left_w - gap, ..page };
+                let edge = Rect::from_min_size(area.min + Vec2::new((page.x + left_w) as f32 / scale, page.y as f32 / scale), Vec2::new(gap as f32 / scale, page.h as f32 / scale));
+                let resp = ui.interact(edge, chrome::uid("split-edge"), egui::Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+                let held = resp.hovered() || resp.dragged();
+                ui.painter().rect_filled(edge, 0, palette.row);
+                let line = Rect::from_center_size(edge.center(), Vec2::new(if held { 2.0 } else { 1.0 }, edge.height()));
+                ui.painter().rect_filled(line, 0, if held { palette.glyph } else { palette.glyph.gamma_multiply(0.32) });
+                if resp.drag_delta().x != 0.0 {
+                    let share = (share + resp.drag_delta().x * scale / page.w.max(1) as f32).clamp(0.2, 0.8);
+                    self.win.split = Some((a, b, share));
+                }
+                let other = if here == a { b } else { a };
+                if !self.web.has(other) {
+                    if let Some(url) = self.win.tabs.tabs().iter().find(|t| t.id == other).map(|t| t.url.clone()).filter(|u| !u.is_empty()) {
+                        self.web.navigate(self.win.hwnd, other, &url);
+                    }
+                }
+                let (mine_r, other_r) = if here == a { (left, right) } else { (right, left) };
+                page = mine_r;
+                side = Some((other, other_r));
+                // Each half's address, floating at its top.
+                if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+                    for (n, (id, r)) in [(a, left), (b, right)].into_iter().enumerate() {
+                        let host = self.win.tabs.tabs().iter().find(|t| t.id == id).map(|t| address::display_parts(&t.url).0).unwrap_or_default();
+                        let top = inner.min + Vec2::new((r.x as f32 + r.w as f32 / 2.0) / scale, r.y as f32 / scale + 10.0);
+                        if chrome::split_pill(&ctx, n, top, &host, id == here, self.win.hwnd) && id != here {
+                            pill_pick = Some(id);
+                        }
+                    }
+                }
+            }
             if self.win.panel_exit.is_some_and(|e| closing || active.is_none_or(|a| a.0 != e.0) || self.win.fullscreen.is_some()) {
                 let (id, _) = self.win.panel_exit.take().unwrap();
                 if let Some((panel, _)) = self.sides.remove(&id) { self.web.close(panel); }
@@ -2630,6 +2836,10 @@ impl Aero {
             }
             let mine = |id| self.win.owns(&self.sides, id) || (first && !self.others.iter().any(|w| w.owns(&self.sides, id)));
             self.web.layout(self.win.hwnd, &mine, active, page, side, (page_open || preparing.is_some()) && !minimized);
+            if pill_pick.is_some() {
+                self.win.split_pick = pill_pick; // acted on next frame, with the tabs free to change
+                ctx.request_repaint();
+            }
             // That first layout is the slow part (about 25 ms), so the motion starts after it
             // instead of stuttering just as it gets going.
             if let Some(g) = self.win.grow.as_mut().filter(|g| !g.prepared) {
@@ -2726,4 +2936,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Aero", options, Box::new(move |cc| Ok(Box::new(Aero::new(cc, demo)))))
+}
+
+#[test]
+fn address_commands_narrow_and_each_one_runs() {
+    assert_eq!(find_commands("sp", true).first().map(|c| c.0), Some("Split view"));
+    assert!(find_commands("", false).iter().all(|c| !COMMANDS.iter().any(|k| k.0 == c.0 && k.2)), "no page commands without a page");
+    assert!(find_commands("zoom out", true).iter().map(|c| c.0).eq(["Zoom out"]));
+    assert!(COMMANDS.iter().all(|c| command_action(c.0).is_some()));
 }

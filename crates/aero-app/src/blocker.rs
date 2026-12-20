@@ -7,7 +7,7 @@ use adblock::lists::ParseOptions;
 use adblock::request::Request;
 use adblock::{Engine, FilterSet};
 use aero_core::address::display_parts;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -21,6 +21,8 @@ const LISTS: [(&str, &str); 3] = [
 const REFRESH: Duration = Duration::from_secs(4 * 24 * 3600);
 const ENGINE_FILE: &str = "engine.dat";
 const OFF_FILE: &str = "off-sites.txt";
+/// Boxes you clicked away (Ctrl+Shift+H): "site<TAB>selector" a line.
+const HIDDEN_FILE: &str = "hidden.txt";
 
 pub struct Blocker {
     engine: Option<Engine>,
@@ -28,6 +30,8 @@ pub struct Blocker {
     pub on: bool,
     /// Sites where the user turned blocking off.
     off: HashSet<String>,
+    /// Per site, the boxes you hid yourself; kept also where blocking is off.
+    hidden: HashMap<String, Vec<String>>,
     dir: PathBuf,
 }
 
@@ -36,7 +40,50 @@ impl Blocker {
         let off = fs::read_to_string(dir.join(OFF_FILE))
             .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        Self { engine: None, on: true, off, dir }
+        let mut hidden: HashMap<String, Vec<String>> = HashMap::new();
+        for line in fs::read_to_string(dir.join(HIDDEN_FILE)).unwrap_or_default().lines() {
+            if let Some((site, sel)) = line.split_once('\t').filter(|(_, s)| safe_selector(s)) {
+                hidden.entry(site.to_owned()).or_default().push(sel.to_owned());
+            }
+        }
+        Self { engine: None, on: true, off, hidden, dir }
+    }
+
+    /// CSS for the boxes you hid on the page's site.
+    pub fn hidden_css(&self, page_url: &str) -> String {
+        let site = display_parts(page_url).0;
+        self.hidden.get(&site).into_iter().flatten().map(|s| format!("{s}{{display:none!important}}\n")).collect()
+    }
+
+    pub fn hidden_count(&self, page_url: &str) -> usize {
+        self.hidden.get(&display_parts(page_url).0).map_or(0, Vec::len)
+    }
+
+    /// Keeps a box hidden on the page's site (`hide`), or lets it show again.
+    pub fn set_hidden(&mut self, page_url: &str, selector: &str, hide: bool) {
+        if !safe_selector(selector) {
+            return;
+        }
+        let list = self.hidden.entry(display_parts(page_url).0).or_default();
+        list.retain(|s| s != selector);
+        if hide {
+            list.push(selector.to_owned());
+        }
+        self.save_hidden();
+    }
+
+    /// Shows every box you hid on the page's site again.
+    pub fn clear_hidden(&mut self, page_url: &str) {
+        if self.hidden.remove(&display_parts(page_url).0).is_some() {
+            self.save_hidden();
+        }
+    }
+
+    fn save_hidden(&mut self) {
+        self.hidden.retain(|_, l| !l.is_empty());
+        let mut lines: Vec<String> = self.hidden.iter().flat_map(|(site, l)| l.iter().map(move |s| format!("{site}\t{s}"))).collect();
+        lines.sort_unstable();
+        let _ = write_atomic(&self.dir.join(HIDDEN_FILE), lines.join("\n").as_bytes());
     }
 
     /// Takes an engine made by [`load_in_background`].
@@ -88,6 +135,12 @@ impl Blocker {
         // One rule per selector: a browser drops a whole rule when one selector in it is invalid.
         selectors.iter().map(|s| format!("{s}{{display:none!important}}\n")).collect()
     }
+}
+
+/// A selector from the page script, safe to put in front of `{display:none!important}`: nothing
+/// that could end the rule or start another one.
+fn safe_selector(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 300 && !s.contains(['{', '}', ';', '<', '@', '\\', '\n', '\r', '\t', '/', '"', '\''])
 }
 
 /// Gets an engine ready off the UI thread and hands it over as bytes: the saved one first (fast),
@@ -206,4 +259,22 @@ mod tests {
             assert_eq!(b.cosmetic_css(page, &["cookie-banner"], &[], true).contains(".cookie-banner"), on);
         }
     }
+}
+
+#[test]
+fn hidden_boxes_are_kept_per_site_and_only_safe_ones() {
+    let dir = std::env::temp_dir().join(format!("aero-hidden-test-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let mut b = Blocker::new(dir.clone());
+    b.set_hidden("https://news.example/a", "#promo>div:nth-of-type(2)", true);
+    b.set_hidden("https://news.example/b", "x}body{display:none", true); // would end the rule
+    b.set_hidden("https://other.example/", ".banner", true);
+    assert_eq!(b.hidden_css("https://news.example/z"), "#promo>div:nth-of-type(2){display:none!important}\n");
+    let again = Blocker::new(dir.clone()); // read back from the file
+    assert_eq!(again.hidden_count("https://news.example/"), 1);
+    b.set_hidden("https://news.example/", "#promo>div:nth-of-type(2)", false);
+    b.clear_hidden("https://other.example/");
+    assert_eq!(Blocker::new(dir.clone()).hidden_count("https://other.example/"), 0);
+    assert_eq!(b.hidden_css("https://news.example/"), "");
+    let _ = fs::remove_dir_all(dir);
 }

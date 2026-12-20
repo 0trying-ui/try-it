@@ -188,6 +188,138 @@
     });
   }
 
+  // Hide anything (Ctrl+Shift+H): Aero asks, you point at a box and click it away; it stays away
+  // on this site. Esc stops. Undo shows it again.
+  const sheet = document.createElement('style');
+  const hideRule = sel => sel + '{display:none!important}';
+  const selectorOf = el => {
+    const parts = [];
+    for (; el && el.nodeType === 1 && el !== document.documentElement && el !== document.body; el = el.parentElement) {
+      if (/^[A-Za-z][\w-]*$/.test(el.id) && document.querySelectorAll('#' + el.id).length === 1) { parts.unshift('#' + el.id); break; }
+      const same = el.parentElement ? [...el.parentElement.children].filter(c => c.localName === el.localName) : [];
+      parts.unshift(same.length > 1 ? el.localName + ':nth-of-type(' + (same.indexOf(el) + 1) + ')' : el.localName);
+    }
+    return parts.length ? parts.join('>') : '';
+  };
+  const chip = (text, undo) => {
+    const c = document.createElement('div');
+    c.setAttribute('style', 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:20px;transform:translateX(-50%);background:#141518;color:#ececee;font:500 13px Inter,Segoe UI,sans-serif;padding:9px 14px;border-radius:10px;box-shadow:0 8px 24px #0006;display:flex;gap:12px;align-items:center');
+    c.textContent = text;
+    if (undo) {
+      const u = document.createElement('span');
+      u.textContent = 'Undo';
+      u.setAttribute('style', 'all:initial;color:#9a9ca3;font:500 13px Inter,Segoe UI,sans-serif;cursor:pointer');
+      u.addEventListener('click', () => { undo(); c.remove(); }, { once: true });
+      c.append(u);
+    }
+    document.documentElement.append(c);
+    return c;
+  };
+  let picking = null;
+  const pick = () => {
+    if (picking) return;
+    const box = document.createElement('div');
+    box.setAttribute('style', 'all:initial;position:fixed;z-index:2147483646;pointer-events:none;outline:2px solid #141518;box-shadow:0 0 0 4px #ffffffcc;border-radius:3px;display:none');
+    const hint = chip('Click a box to hide it on this site · Esc to stop');
+    document.documentElement.append(box);
+    let target = null;
+    const move = e => {
+      target = e.target === hint || hint.contains(e.target) ? null : e.target;
+      if (!target) { box.style.display = 'none'; return; }
+      const r = target.getBoundingClientRect();
+      Object.assign(box.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+    };
+    const stop = () => {
+      removeEventListener('mousemove', move, true); removeEventListener('click', click, true);
+      removeEventListener('keydown', key, true); box.remove(); hint.remove(); picking = null;
+    };
+    const click = e => {
+      e.preventDefault(); e.stopPropagation();
+      const sel = target && selectorOf(target);
+      stop();
+      if (!sel) return;
+      if (!sheet.isConnected) document.documentElement.append(sheet);
+      sheet.textContent += hideRule(sel) + '\n';
+      post('hide:' + sel);
+      const done = chip('Hidden on this site', () => {
+        sheet.textContent = sheet.textContent.replace(hideRule(sel) + '\n', '');
+        post('unhide:' + sel);
+      });
+      setTimeout(() => done.remove(), 6000);
+    };
+    const key = e => { if (e.key === 'Escape') { e.preventDefault(); stop(); } };
+    addEventListener('mousemove', move, true); addEventListener('click', click, true); addEventListener('keydown', key, true);
+    picking = stop;
+  };
+  // Reading mode (Ctrl+Shift+R): just the article, over the page, in Aero's reading style. The
+  // page stays underneath; turning it off removes the layer.
+  const STRIP = 'script,style,link,noscript,iframe,form,button,input,select,textarea,nav,aside,footer,header,svg,canvas,video,audio,object,embed,[role=navigation],[role=complementary],[aria-hidden=true],[hidden]';
+  const KEEP_ATTR = { a: ['href'], img: ['src', 'alt'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] };
+  const article = () => {
+    const best = el => [...el.querySelectorAll('p')].reduce((n, p) => n + p.textContent.trim().length, 0);
+    let pick = document.querySelector('article, main, [role=main]');
+    if (!pick || best(pick) < 600) {
+      // The block holding the most paragraph text, counted on each paragraph's parent.
+      const score = new Map();
+      for (const p of document.querySelectorAll('p')) {
+        const n = p.textContent.trim().length, up = p.parentElement;
+        if (n > 40 && up) score.set(up, (score.get(up) || 0) + n);
+      }
+      let top = 0;
+      for (const [el, n] of score) if (n > top) { top = n; pick = el; }
+    }
+    return pick && best(pick) >= 600 ? pick : null;
+  };
+  let reader = null, readerOverflow = '';
+  const read = style => {
+    if (reader) { reader.remove(); reader = null; document.documentElement.style.overflow = readerOverflow; post('reading:0'); return; }
+    const src = article();
+    if (!src) return;
+    const body = src.cloneNode(true);
+    for (const el of body.querySelectorAll(STRIP)) el.remove();
+    for (const el of [body, ...body.querySelectorAll('*')]) {
+      const tag = el.localName;
+      if (tag === 'img' && !el.getAttribute('src')) { const lazy = el.getAttribute('data-src'); if (lazy) el.setAttribute('src', lazy); }
+      for (const a of [...el.attributes]) if (!(KEEP_ATTR[tag] || []).includes(a.name)) el.removeAttribute(a.name);
+      if (tag === 'a' && /^\s*javascript:/i.test(el.getAttribute('href') || '')) el.removeAttribute('href');
+    }
+    const title = (document.querySelector('h1') || {}).textContent || document.title;
+    const words = body.textContent.split(/\s+/).length;
+    reader = document.createElement('div');
+    reader.setAttribute('style', 'all:initial;position:fixed;inset:0;z-index:2147483647;overflow:auto;background:' + style.bg);
+    const root = reader.attachShadow({ mode: 'closed' });
+    const css = `:host{all:initial}.r{max-width:680px;margin:0 auto;padding:56px 28px 96px;color:${style.fg};font:19px/1.65 ${style.font}}
+      h1.t{font-size:34px;line-height:1.2;margin:0 0 6px;font-weight:600}.m{color:${style.dim};font:13px system-ui,sans-serif;margin-bottom:32px}
+      h1,h2,h3,h4{line-height:1.3;font-weight:600}a{color:inherit}img{max-width:100%;height:auto;border-radius:6px}
+      pre,code{font:15px Consolas,monospace;white-space:pre-wrap}blockquote{margin:0;padding-left:18px;border-left:3px solid ${style.dim}}
+      table{border-collapse:collapse;font-size:16px}td,th{border:1px solid ${style.dim}55;padding:4px 8px}`;
+    try { const sheet = new CSSStyleSheet(); sheet.replaceSync(css); root.adoptedStyleSheets = [sheet]; }
+    catch { const st = document.createElement('style'); st.textContent = css; root.append(st); }
+    const wrap = document.createElement('div'); wrap.className = 'r';
+    const h = document.createElement('h1'); h.className = 't'; h.textContent = title.trim();
+    const m = document.createElement('div'); m.className = 'm'; m.textContent = location.hostname + ' · ' + Math.max(1, Math.round(words / 230)) + ' min read';
+    for (const dup of body.querySelectorAll('h1')) if (dup.textContent.trim() === title.trim()) dup.remove();
+    wrap.append(h, m, body);
+    root.append(wrap);
+    readerOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    document.documentElement.append(reader);
+    post('reading:1');
+  };
+  addEventListener('DOMContentLoaded', () => setTimeout(() => { if (article()) post('article:1'); }, 300));
+
+  bridge.addEventListener('message', e => {
+    if (!e.data || e.data.origin !== location.origin) return;
+    if (e.data.pick) pick();
+    if (e.data.read) read(e.data.read);
+  });
+
+  // The floating video's "back to tab" closes it while it plays and the tab is hidden: show the tab.
+  addEventListener('leavepictureinpicture', e => {
+    const v = e.target;
+    setTimeout(() => { if (document.hidden && v instanceof HTMLVideoElement && !v.paused) post('pip:back'); }, 0);
+  }, true);
+
   const seenClasses = new Set(), seenIds = new Set();
   let newClasses = [], newIds = [], flushTimer = 0;
   const note = el => {

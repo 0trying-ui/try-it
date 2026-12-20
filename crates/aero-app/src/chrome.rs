@@ -137,6 +137,14 @@ pub fn uid(part: impl std::hash::Hash + std::fmt::Debug) -> Id {
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
+    /// Point at a box on the page and click it away (Ctrl+Shift+H).
+    HideBox,
+    /// Two tabs side by side, or back to one (Ctrl+\\).
+    Split,
+    /// Just the article, in Aero's reading style (Ctrl+Shift+R).
+    Reading,
+    /// The page's playing video in a floating window (Ctrl+Shift+P).
+    FloatVideo,
     Minimize,
     ToggleMaximize,
     Close,
@@ -258,6 +266,8 @@ pub struct ChromeState<'a> {
     pub zoom: (u32, f32),
     /// Whether the page is bookmarked; `None` when it can't be (no web page).
     pub bookmarked: Option<bool>,
+    /// The page can be read in reading mode: `Some(on)` shows the book mark.
+    pub reader: Option<bool>,
     /// The row of bookmarks under the page's row, its height now (it slides open), and their icons.
     pub bookmarks: &'a [Bookmark],
     pub bookmarks_h: f32,
@@ -946,6 +956,8 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
                     hairline(ui, pal);
                     switch(ui, pal, &mut s.animations, "Smooth window motion");
                 });
+                section(ui, "Reading mode");
+                segmented(ui, pal, &mut s.reading, &aero_core::settings::READING, true, false);
                 section(ui, "Background picture");
                 ui.horizontal(|ui| {
                     if ui.button(text(if picture { "Change…" } else { "Choose…" })).clicked() {
@@ -1557,6 +1569,8 @@ pub struct Suggestion {
     pub when: String,
     pub icon: Option<egui::TextureId>,
     pub bookmark: bool,
+    /// An address command (">"): no site tile, and `when` is its key, in a keycap.
+    pub command: bool,
 }
 
 pub enum SuggestPick {
@@ -1604,6 +1618,19 @@ pub fn suggestions(ctx: &egui::Context, at: Pos2, width: f32, rows: &[Suggestion
             let hovered = ui.rect_contains_pointer(r);
             if hovered || selected == Some(i) {
                 p.rect_filled(r, 8, pal.hover);
+            }
+            if row.command {
+                if !row.when.is_empty() {
+                    let key = p.layout_no_wrap(row.when.clone(), t::regular(11.5), pal.dim);
+                    let cap = Rect::from_min_size(Pos2::new(r.right() - 10.0 - key.size().x - 12.0, r.center().y - 10.0), Vec2::new(key.size().x + 12.0, 20.0));
+                    p.rect_stroke(cap, 5, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+                    p.galley(cap.center() - key.size() / 2.0, key, pal.dim);
+                }
+                p.text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, &row.title, t::regular(13.5), pal.text);
+                if pick.is_none() && resp.clicked() {
+                    pick = Some(SuggestPick::Open(i, false));
+                }
+                continue;
             }
             let tile = Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(16.0));
             match row.icon {
@@ -1655,6 +1682,39 @@ pub fn suggestions(ctx: &egui::Context, at: Pos2, width: f32, rows: &[Suggestion
         }
         (pick, focused)
     })
+}
+
+/// In split view, a half's address as a small pill floating on its page: a window of Aero's own,
+/// as Aero can't paint over a page. `at` is the pill's top centre on the screen, in points.
+/// Returns whether it was clicked.
+pub fn split_pill(ctx: &egui::Context, which: usize, at: Pos2, host: &str, active: bool, owner: isize) -> bool {
+    const SHADOW: f32 = 10.0;
+    let pal = t::Palette::for_theme(ctx.theme());
+    let font = t::regular(12.0);
+    let w = ctx.fonts_mut(|f| f.layout_no_wrap(host.to_owned(), font.clone(), pal.text).size().x) + 24.0;
+    let size = Vec2::new(w, 24.0);
+    let title = format!("Aero split {}-{which}", WINDOW.get());
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title.clone())
+        .with_position(at - Vec2::new(size.x / 2.0 + SHADOW, SHADOW))
+        .with_inner_size(size + Vec2::splat(2.0 * SHADOW))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_has_shadow(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_active(false);
+    let mut clicked = false;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(&title), builder, |ui, _| {
+        crate::platform::own(&title, owner);
+        let r = ui.max_rect().shrink(SHADOW);
+        let resp = ui.interact(r, uid(("split-pill", which)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().add(Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(70) }.as_shape(r, 12));
+        ui.painter().rect(r, 12, if resp.hovered() { pal.hover } else { pal.row }, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, host, font.clone(), if active { pal.text } else { pal.dim });
+        clicked = resp.clicked();
+    });
+    clicked
 }
 
 fn back_button(ui: &mut Ui, r: Rect, enabled: bool, pal: &t::Palette, out: &mut Vec<Action>) {
@@ -1757,6 +1817,14 @@ fn text_input(ui: &mut Ui, r: Rect, input: &mut String, focus: bool, size: f32, 
     ui.visuals_mut().selection.stroke.color = pal.text;
     ui.visuals_mut().weak_text_color = Some(pal.dim); // the hint
     let resp = ui.put(r, edit);
+    // A site shortcut ("yt cats") names the site it will search, at the right end if there's room.
+    if let Some((site, ..)) = aero_core::address::shortcut(input).filter(|_| resp.has_focus()) {
+        let typed = ui.painter().layout_no_wrap(input.clone(), t::regular(size), pal.text).size().x;
+        let label = ui.painter().layout_no_wrap(format!("Search {site}  ↵"), t::regular(12.0), pal.dim);
+        if typed + label.size().x + 24.0 < r.width() {
+            ui.painter().galley(Pos2::new(r.right() - label.size().x - 4.0, r.center().y - label.size().y / 2.0), label, pal.dim);
+        }
+    }
     if resp.secondary_clicked() { out.push(Action::AddressMenu); }
     if resp.clicked() { out.push(Action::Suggest); }
     // Select it all, so typing replaces the old address. egui drops a selection made before the
@@ -1941,6 +2009,29 @@ fn pill_marks(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, pill_hovered: bool, ou
         }
         if resp.clicked() {
             out.push(Action::Bookmark);
+        }
+        left = hit.left() - 2.0;
+    }
+    // An open book: reading mode, bright while it's on.
+    if let Some(on) = st.reader {
+        let hit = Rect::from_center_size(Pos2::new(left - 11.0, cy), Vec2::splat(22.0));
+        let resp = ui.interact(hit, uid("reader"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if on { "Back to the page (Ctrl+Shift+R)" } else { "Reading mode (Ctrl+Shift+R)" });
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(hit, 6, pal.hover);
+        }
+        let ink = Stroke::new(1.2, if on || resp.hovered() { pal.text } else { pal.dim });
+        let c = hit.center();
+        for side in [-1.0, 1.0] {
+            let outer = c.x + side * 6.0;
+            p.line_segment([Pos2::new(c.x, c.y - 3.5), Pos2::new(c.x, c.y + 4.5)], ink);
+            p.line_segment([Pos2::new(c.x, c.y - 3.5), Pos2::new(outer, c.y - 4.5)], ink);
+            p.line_segment([Pos2::new(outer, c.y - 4.5), Pos2::new(outer, c.y + 3.5)], ink);
+            p.line_segment([Pos2::new(outer, c.y + 3.5), Pos2::new(c.x, c.y + 4.5)], ink);
+        }
+        if resp.clicked() {
+            out.push(Action::Reading);
         }
         left = hit.left() - 2.0;
     }
@@ -2266,7 +2357,9 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
             out.push(Action::Forward);
         }
-        if i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::COMMAND, Key::R) {
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
+            out.push(Action::Reading);
+        } else if i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::COMMAND, Key::R) {
             out.push(Action::Reload);
         }
         if i.consume_key(Modifiers::COMMAND, Key::L) {
@@ -2276,9 +2369,14 @@ pub fn shortcuts(ctx: &egui::Context, tabs: &TabStrip, out: &mut Vec<Action>) {
         else if i.consume_key(Modifiers::COMMAND, Key::E) {
             out.push(Action::Side);
         }
-        if i.consume_key(Modifiers::COMMAND, Key::H) { out.push(Action::History); }
+        // Before Ctrl+H, which would match with Shift held too.
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H) { out.push(Action::HideBox); }
+        else if i.consume_key(Modifiers::COMMAND, Key::H) { out.push(Action::History); }
         if i.consume_key(Modifiers::COMMAND, Key::J) { out.push(Action::Downloads); }
-        if i.consume_key(Modifiers::COMMAND, Key::P) { out.push(Action::Print); }
+        if i.consume_key(Modifiers::COMMAND, Key::Backslash) { out.push(Action::Split); }
+        // Before Ctrl+P, which would match with Shift held too.
+        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P) { out.push(Action::FloatVideo); }
+        else if i.consume_key(Modifiers::COMMAND, Key::P) { out.push(Action::Print); }
         if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D) { out.push(Action::Bookmarks); }
         else if i.consume_key(Modifiers::COMMAND, Key::D) { out.push(Action::Bookmark); }
         if i.consume_key(Modifiers::COMMAND, Key::F) {
@@ -2414,6 +2512,7 @@ mod tests {
             side: None,
             zoom: (100, 0.0),
             bookmarked: Some(false),
+            reader: None,
             bookmarks: &[],
             bookmarks_h: 0.0,
             bookmark_icons: Vec::new(),

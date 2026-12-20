@@ -1,5 +1,23 @@
 //! What the search bar does with typed text: open it as an address, or search for it.
 
+/// Site shortcuts: a short word before a search searches that site ("yt cats"): word, site, address.
+/// No one-letter words: "r language" or "w hotel" are ordinary searches.
+pub const SHORTCUTS: [(&str, &str, &str); 5] = [
+    ("yt", "YouTube", "https://www.youtube.com/results?search_query="),
+    ("wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+    ("gh", "GitHub", "https://github.com/search?q="),
+    ("maps", "Google Maps", "https://www.google.com/maps/search/?api=1&query="),
+    ("reddit", "Reddit", "https://www.reddit.com/search/?q="),
+];
+
+/// The site a shortcut in `text` searches, its address, and the words to search for.
+pub fn shortcut(text: &str) -> Option<(&'static str, &'static str, &str)> {
+    let (word, rest) = text.trim_start().split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    let (_, site, url) = SHORTCUTS.iter().find(|(w, ..)| w.eq_ignore_ascii_case(word))?;
+    (!rest.is_empty()).then_some((*site, *url, rest))
+}
+
 /// Turns typed text into the URL to open, or `search` (see [`crate::settings::SEARCH`]) with the
 /// text after it. `None` for blank input.
 pub fn resolve(input: &str, search: &str) -> Option<String> {
@@ -9,6 +27,9 @@ pub fn resolve(input: &str, search: &str) -> Option<String> {
     }
     if text.contains("://") || text.starts_with("about:") || text.starts_with("data:") {
         return Some(text.to_owned());
+    }
+    if let Some((_, url, words)) = shortcut(text) {
+        return Some(format!("{url}{}", encode(words)));
     }
     if !text.contains(char::is_whitespace) && looks_like_host(text) {
         let host = text.split(['/', '?', '#']).next().unwrap_or(text);
@@ -70,6 +91,18 @@ pub fn keep_end(host: &str, fits: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn site_shortcuts_search_that_site() {
+        use super::{resolve, shortcut};
+        let g = "https://www.google.com/search?q=";
+        assert_eq!(resolve("yt cats playing", g).as_deref(), Some("https://www.youtube.com/results?search_query=cats+playing"));
+        assert_eq!(resolve("Wiki  Bauhaus ", g).as_deref(), Some("https://en.wikipedia.org/w/index.php?search=Bauhaus"));
+        assert_eq!(resolve("r language", g).as_deref(), Some("https://www.google.com/search?q=r+language"));
+        assert_eq!(resolve("yt", g).as_deref(), Some("https://www.google.com/search?q=yt")); // nothing to search for
+        assert_eq!(resolve("ytcats", g).as_deref(), Some("https://www.google.com/search?q=ytcats"));
+        assert_eq!(shortcut("gh aero").map(|s| s.0), Some("GitHub"));
+    }
+
     use super::*;
 
     const SEARCH: &str = crate::settings::SEARCH[0].1;

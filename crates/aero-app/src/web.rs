@@ -53,6 +53,12 @@ pub enum WebEvent {
     EngineMissing(String),
     /// The page was zoomed to this percent (Ctrl + / Ctrl − / Ctrl+wheel, or by Aero).
     Zoom(TabId, u32),
+    /// "Back to tab" was pressed on its floating video.
+    BackToTab(TabId),
+    /// The page holds an article reading mode can show.
+    Article(TabId),
+    /// Reading mode turned on or off on the page.
+    Reading(TabId, bool),
 }
 
 impl WebEvent {
@@ -60,7 +66,7 @@ impl WebEvent {
     pub fn tab(&self) -> Option<TabId> {
         use WebEvent::*;
         match self {
-            SearchSelection(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) | Zoom(t, _) => Some(*t),
+            SearchSelection(t, _) | BackToTab(t) | Article(t) | Reading(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) | Zoom(t, _) => Some(*t),
             History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) | AddExtension(tab) | LoginUsed(tab, _) => Some(*tab),
             Popup(t, ..) => Some(*t),
             Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
@@ -121,6 +127,7 @@ pub fn shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(egui::Mo
         (true, false, 0x45) => Key::E,
         (true, false, 0x46) => Key::F,
         (true, false, 0x4E) => Key::N,
+        (true, false, 0xDC) => Key::Backslash,
         (true, false, 0x4C) => Key::L,
         (true, false, 0x52) => Key::R,
         (true, false, 0x54) => Key::T,
@@ -582,6 +589,11 @@ mod imp {
             self.views.get(&tab).is_some_and(|v| v.ready)
         }
 
+        /// The tab's page exists or is being made.
+        pub fn has(&self, tab: TabId) -> bool {
+            self.views.contains_key(&tab) || self.pending.contains_key(&tab)
+        }
+
         pub fn side_key(&self, on: bool) {
             self.shared.side_key.set(on);
         }
@@ -696,6 +708,11 @@ mod imp {
                             }
                             memory_target(&v.webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                             let _ = v.controller.SetIsVisible(true);
+                            // Its video comes back from the floating window.
+                            if shows {
+                                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                                let _ = v.webview.ExecuteScript(w!("document.pictureInPictureElement&&document.exitPictureInPicture()"), &done);
+                            }
                             if shows {
                                 let _ = v.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                             }
@@ -708,6 +725,10 @@ mod imp {
                         continue;
                     }
                     if v.shown {
+                        // Leaving a tab that plays a video (another tab, a new tab, minimizing): it goes on in a floating window.
+                        if playing_audio(&v.webview) {
+                            float_video(&v.webview);
+                        }
                         let _ = v.controller.SetIsVisible(false);
                         memory_target(&v.webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                         v.shown = false;
@@ -887,6 +908,18 @@ mod imp {
                 }
             } else if let Some(rest) = msg.strip_prefix("cosmetic:") {
                 self.hide_elements(tab, rest);
+            } else if let Some((hide, sel)) = msg.strip_prefix("hide:").map(|s| (true, s)).or_else(|| msg.strip_prefix("unhide:").map(|s| (false, s))) {
+                // A box you clicked away (Ctrl+Shift+H) stays away on that site; a private window keeps nothing.
+                let page = self.shared.page.borrow().get(&tab).cloned();
+                if let Some(page) = page.filter(|_| !self.private.contains(&tab)) {
+                    self.shared.blocker.borrow_mut().set_hidden(&page, sel, hide);
+                }
+            } else if msg == "article:1" {
+                out.push(WebEvent::Article(tab));
+            } else if let Some(on) = msg.strip_prefix("reading:") {
+                out.push(WebEvent::Reading(tab, on == "1"));
+            } else if msg == "pip:back" {
+                out.push(WebEvent::BackToTab(tab));
             } else if msg == "store:add" {
                 out.push(WebEvent::AddExtension(tab));
             } else if let Some(pic) = msg.strip_prefix("account:").filter(|_| !self.private.contains(&tab)) {
@@ -935,7 +968,10 @@ mod imp {
             let classes: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
             let ids: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
             let Some(page) = self.shared.page.borrow().get(&tab).cloned() else { return };
-            let css = self.shared.blocker.borrow().cosmetic_css(&page, &classes, &ids, first);
+            let blocker = self.shared.blocker.borrow();
+            let mut css = if first { blocker.hidden_css(&page) } else { String::new() };
+            css += &blocker.cosmetic_css(&page, &classes, &ids, first);
+            drop(blocker);
             let (Some(v), false) = (self.views.get(&tab), css.is_empty()) else { return };
             let script = format!(
                 "(()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}})()",
@@ -1128,6 +1164,52 @@ mod imp {
         /// Turns the ad blocker off for the tab's site (or back on) and reloads the page.
         pub fn toggle_blocking(&mut self, tab: TabId, url: &str) {
             self.shared.blocker.borrow_mut().toggle(url);
+            self.reload(tab);
+        }
+
+        /// Ctrl+Shift+P: the tab's playing video in a floating window.
+        pub fn float_video(&self, tab: TabId) {
+            if let Some(v) = self.views.get(&tab) {
+                float_video(&v.webview);
+            }
+        }
+
+        /// Lets you point at a box on the page and click it away (the page script does the rest).
+        pub fn pick_hide(&self, tab: TabId) {
+            self.tell_page(tab, "\"pick\":true");
+        }
+
+        /// Reading mode on or off; `style` is the reading look as JSON.
+        pub fn read(&self, tab: TabId, style: &str) {
+            self.tell_page(tab, &format!("\"read\":{style}"));
+        }
+
+        /// A message for the page script, naming the page's origin so it lands only on that page.
+        fn tell_page(&self, tab: TabId, what: &str) {
+            let Some(v) = self.views.get(&tab) else { return };
+            let mut p = PWSTR::null();
+            // Any http(s) page, as its own `location.origin` spells it (the page script checks it).
+            let origin = unsafe { v.webview.Source(&mut p) }.ok().and_then(|()| {
+                let url = take_pwstr(p);
+                let (scheme, rest) = url.split_once("://")?;
+                let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+                let host = host.strip_suffix(if scheme == "https" { ":443" } else { ":80" }).unwrap_or(&host).to_owned();
+                (matches!(scheme, "http" | "https") && !host.is_empty() && !host.contains('@')).then(|| format!("{scheme}://{host}"))
+            });
+            if let Some(origin) = origin {
+                let json = format!("{{{what},\"origin\":{}}}", js_string(&origin));
+                let _ = unsafe { v.webview.PostWebMessageAsJson(&HSTRING::from(json)) };
+            }
+        }
+
+        /// How many boxes you hid on this page's site.
+        pub fn hidden_count(&self, url: &str) -> usize {
+            self.shared.blocker.borrow().hidden_count(url)
+        }
+
+        /// Shows the boxes you hid on the site again.
+        pub fn show_hidden(&mut self, tab: TabId, url: &str) {
+            self.shared.blocker.borrow_mut().clear_hidden(url);
             self.reload(tab);
         }
     }
@@ -1627,6 +1709,16 @@ mod imp {
         }
     }
 
+    /// Puts the page's playing video in a floating window over every app. The engine allows that
+    /// only after a click on the page, so it's asked as if there had been one (DevTools'
+    /// `userGesture`); the script only looks for a playing video.
+    fn float_video(webview: &ICoreWebView2) {
+        const FLOAT: &str = "(()=>{const v=[...document.querySelectorAll('video')].find(v=>!v.paused&&!v.ended&&v.readyState>2&&v.offsetWidth>0&&!v.disablePictureInPicture);if(v&&document.pictureInPictureEnabled&&!document.pictureInPictureElement)v.requestPictureInPicture().catch(()=>{})})()";
+        let args = format!("{{\"expression\":{},\"userGesture\":true}}", js_string(FLOAT));
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { webview.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &HSTRING::from(args), &done) };
+    }
+
     unsafe fn playing_audio(webview: &ICoreWebView2) -> bool {
         let mut playing = BOOL(0);
         webview.cast::<ICoreWebView2_8>().is_ok_and(|w8| w8.IsDocumentPlayingAudio(&mut playing).is_ok()) && playing.as_bool()
@@ -1690,6 +1782,7 @@ mod imp_stub {
         pub fn move_to(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool) {}
         pub fn layout(&mut self, _parent: isize, _mine: &dyn Fn(TabId) -> bool, _active: Option<(TabId, &str)>, _rect: PxRect, _side: Option<(TabId, PxRect)>, _visible: bool) {}
         pub fn ready(&self, _tab: TabId) -> bool { false }
+        pub fn has(&self, _tab: TabId) -> bool { false }
         pub fn side_key(&self, _on: bool) {}
         pub fn keep(&mut self, _tab: TabId, _: TabId) {}
         pub fn chat(&self, _: TabId) -> bool { false }
@@ -1721,6 +1814,11 @@ mod imp_stub {
             false
         }
         pub fn toggle_blocking(&mut self, _tab: TabId, _url: &str) {}
+        pub fn pick_hide(&self, _tab: TabId) {}
+        pub fn read(&self, _tab: TabId, _style: &str) {}
+        pub fn float_video(&self, _tab: TabId) {}
+        pub fn hidden_count(&self, _url: &str) -> usize { 0 }
+        pub fn show_hidden(&mut self, _tab: TabId, _url: &str) {}
         pub fn set_blocking(&mut self, _on: bool) {}
         pub fn helpers(&self) -> Vec<u32> {
             Vec::new()
