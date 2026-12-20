@@ -4,7 +4,7 @@ members = ["crates/aero-core", "crates/aero-app"]
 
 [workspace.package]
 edition = "2021"
-version = "0.2.1"
+version = "0.2.2"
 license = "MIT"
 
 [profile.release]
