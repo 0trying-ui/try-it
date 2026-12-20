@@ -2862,7 +2862,6 @@ impl Aero {
     }
 }
 
-#[cfg(windows)]
 /// A web address or a page file Aero was started with; anything else is ignored.
 fn link_from_arg(arg: &str) -> Option<String> {
     let lower = arg.to_ascii_lowercase();
@@ -2875,6 +2874,7 @@ fn link_from_arg(arg: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 static ONLY: std::sync::OnceLock<platform::OnlyAero> = std::sync::OnceLock::new();
 
 /// From here on another Aero may start.

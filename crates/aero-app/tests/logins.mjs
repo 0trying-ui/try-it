@@ -50,7 +50,7 @@ try {
   // Aero's side of the bridge, played by the test: what the page posts, and sending it a login.
   const bridge = `window.sent = []; window.chrome ??= {}; chrome.webview = {
     postMessage: m => sent.push(m),
-    addEventListener: (_, f) => { window.fill = (name, pass, from = location.origin) => f({ data: { origin: from, fill: [name, pass] } }); } };`;
+    addEventListener: (_, f) => { (window.heard ||= []).push(f); window.fill = (name, pass, from = location.origin) => window.heard.forEach(h => h({ data: { origin: from, fill: [name, pass] } })); } };`;
   await send('Page.addScriptToEvaluateOnNewDocument', { source: bridge + script });
 
   const open = async name => {
