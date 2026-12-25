@@ -21,7 +21,7 @@ const LISTS: [(&str, &str); 3] = [
 const REFRESH: Duration = Duration::from_secs(4 * 24 * 3600);
 const ENGINE_FILE: &str = "engine.dat";
 const OFF_FILE: &str = "off-sites.txt";
-/// Boxes you clicked away (Ctrl+Shift+H): "site<TAB>selector" a line.
+/// Boxes you clicked away (Ctrl+Shift+H): "site<TAB>selector" or "site/page<TAB>selector" a line.
 const HIDDEN_FILE: &str = "hidden.txt";
 
 pub struct Blocker {
@@ -30,7 +30,7 @@ pub struct Blocker {
     pub on: bool,
     /// Sites where the user turned blocking off.
     off: HashSet<String>,
-    /// Per site, the boxes you hid yourself; kept also where blocking is off.
+    /// Per site or page of it, the boxes you hid yourself; kept also where blocking is off.
     hidden: HashMap<String, Vec<String>>,
     dir: PathBuf,
 }
@@ -49,22 +49,23 @@ impl Blocker {
         Self { engine: None, on: true, off, hidden, dir }
     }
 
-    /// CSS for the boxes you hid on the page's site.
+    /// CSS for the boxes you hid on the page or all over its site.
     pub fn hidden_css(&self, page_url: &str) -> String {
-        let site = display_parts(page_url).0;
-        self.hidden.get(&site).into_iter().flatten().map(|s| format!("{s}{{display:none!important}}\n")).collect()
+        hidden_keys(page_url).iter().filter_map(|k| self.hidden.get(k)).flatten().map(|s| format!("{s}{{display:none!important}}\n")).collect()
     }
 
     pub fn hidden_count(&self, page_url: &str) -> usize {
-        self.hidden.get(&display_parts(page_url).0).map_or(0, Vec::len)
+        hidden_keys(page_url).iter().filter_map(|k| self.hidden.get(k)).map(Vec::len).sum()
     }
 
-    /// Keeps a box hidden on the page's site (`hide`), or lets it show again.
+    /// Keeps a box hidden (`hide`), or lets it show again: all over the site when the selector is the
+    /// box's own name, only on this page when it's a place ("a>b"), which holds something else elsewhere.
     pub fn set_hidden(&mut self, page_url: &str, selector: &str, hide: bool) {
         if !safe_selector(selector) {
             return;
         }
-        let list = self.hidden.entry(display_parts(page_url).0).or_default();
+        let [site, page] = hidden_keys(page_url);
+        let list = self.hidden.entry(if selector.contains('>') { page } else { site }).or_default();
         list.retain(|s| s != selector);
         if hide {
             list.push(selector.to_owned());
@@ -72,11 +73,12 @@ impl Blocker {
         self.save_hidden();
     }
 
-    /// Shows every box you hid on the page's site again.
+    /// Shows every box hidden on this page again.
     pub fn clear_hidden(&mut self, page_url: &str) {
-        if self.hidden.remove(&display_parts(page_url).0).is_some() {
-            self.save_hidden();
+        for key in hidden_keys(page_url) {
+            self.hidden.remove(&key);
         }
+        self.save_hidden();
     }
 
     fn save_hidden(&mut self) {
@@ -137,10 +139,17 @@ impl Blocker {
     }
 }
 
+/// What boxes hidden on this page are kept under: its site, and the page itself ("news.example/a?b").
+fn hidden_keys(page_url: &str) -> [String; 2] {
+    let (site, path) = display_parts(page_url.split('#').next().unwrap_or(page_url));
+    let page = format!("{site}{}", if path.is_empty() { "/" } else { &path });
+    [site, page]
+}
+
 /// A selector from the page script, safe to put in front of `{display:none!important}`: nothing
 /// that could end the rule or start another one.
 fn safe_selector(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 300 && !s.contains(['{', '}', ';', '<', '@', '\\', '\n', '\r', '\t', '/', '"', '\''])
+    !s.is_empty() && s.len() <= 2000 && !s.contains(['{', '}', ';', '<', '@', '\\', '\n', '\r', '\t', '/', '"', '\''])
 }
 
 /// Gets an engine ready off the UI thread and hands it over as bytes: the saved one first (fast),
@@ -186,14 +195,23 @@ fn is_stale(file: &Path) -> bool {
     age.is_none_or(|a| a > REFRESH)
 }
 
+/// Where a download is written until it's complete. Added to the whole name, so it's never `to` itself:
+/// `download` deletes this file at the end, and that once threw away every finished update.
+fn partial(to: &Path) -> PathBuf {
+    let mut name = to.as_os_str().to_owned();
+    name.push(".part");
+    name.into()
+}
+
 /// curl.exe comes with Windows 10 and 11, so Aero needs no web library of its own for this.
 /// Files of `min_bytes` or less count as failed (an error page instead of the file).
+/// It gives up when nothing much has come for 30 seconds, not because the line is slow.
 pub fn download(url: &str, to: &Path, min_bytes: u64) -> bool {
-    let part = to.with_extension("part");
+    let part = partial(to);
     // Windows' own copy, not whatever curl.exe sits next to Aero or on PATH.
     let curl = std::env::var_os("SystemRoot").map_or("curl.exe".into(), |root| Path::new(&root).join(r"System32\curl.exe"));
     let mut cmd = std::process::Command::new(curl);
-    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "90", "--max-filesize", "30000000", "-o"])
+    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "--max-time", "900", "--max-filesize", "30000000", "-o"])
         .arg(&part)
         .arg(url);
     #[cfg(windows)]
@@ -232,6 +250,13 @@ mod tests {
     }
 
     #[test]
+    fn a_download_never_shares_its_file_with_the_unfinished_one() {
+        for name in ["download.part", "latest.json", "avatar"] {
+            assert_ne!(partial(Path::new(name)), Path::new(name));
+        }
+    }
+
+    #[test]
     fn blocks_listed_requests_and_respects_off_sites() {
         let mut b = blocker("||ads.example.net^\n##.cookie-banner\nnews.example.com##.promo");
         let page = "https://news.example.com/story";
@@ -267,14 +292,22 @@ fn hidden_boxes_are_kept_per_site_and_only_safe_ones() {
     let _ = fs::create_dir_all(&dir);
     let mut b = Blocker::new(dir.clone());
     b.set_hidden("https://news.example/a", "#promo>div:nth-of-type(2)", true);
+    b.set_hidden("https://news.example/a", "p.advert", true);
     b.set_hidden("https://news.example/b", "x}body{display:none", true); // would end the rule
     b.set_hidden("https://other.example/", ".banner", true);
-    assert_eq!(b.hidden_css("https://news.example/z"), "#promo>div:nth-of-type(2){display:none!important}\n");
+    // A box's own name hides it all over the site; its place only on that page.
+    assert_eq!(b.hidden_css("https://news.example/z"), "p.advert{display:none!important}\n");
+    assert_eq!(b.hidden_count("https://news.example/a#part"), 2);
+    assert_eq!(b.hidden_count("https://news.example/a?other"), 1);
+    b.set_hidden("https://news.example/", &["div:nth-of-type(2)"; 60].join(">"), true); // deep in a page
+    assert_eq!((b.hidden_count("https://news.example/"), b.hidden_count("https://news.example/z")), (2, 1));
+    b.clear_hidden("https://news.example/");
+    assert_eq!(b.hidden_count("https://news.example/"), 0);
     let again = Blocker::new(dir.clone()); // read back from the file
-    assert_eq!(again.hidden_count("https://news.example/"), 1);
-    b.set_hidden("https://news.example/", "#promo>div:nth-of-type(2)", false);
+    assert_eq!(again.hidden_css("https://news.example/a"), "#promo>div:nth-of-type(2){display:none!important}\n");
+    b.set_hidden("https://news.example/a", "#promo>div:nth-of-type(2)", false);
     b.clear_hidden("https://other.example/");
     assert_eq!(Blocker::new(dir.clone()).hidden_count("https://other.example/"), 0);
-    assert_eq!(b.hidden_css("https://news.example/"), "");
+    assert_eq!(b.hidden_css("https://news.example/a"), "");
     let _ = fs::remove_dir_all(dir);
 }

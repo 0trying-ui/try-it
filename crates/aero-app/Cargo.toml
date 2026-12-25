@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-aero-core = { version = "0.2.2", path = "../aero-core" }
+aero-core = { version = "0.2.3", path = "../aero-core" }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "single-thread"] }
 # Both already come with adblock.
 base64 = "0.23"

@@ -15,7 +15,8 @@ pub enum WebEvent {
     History { tab: TabId, back: bool },
     Loading(TabId, bool),
     Video(TabId, bool),
-    SearchSelection(TabId, String),
+    /// The page (or side panel) was right-clicked; answer with [`Web::page_menu`].
+    PageMenu(TabId, (i32, i32), Vec<PageItem>),
     /// The colour along the page's top edge, for the top row.
     Color(TabId, [u8; 3]),
     /// Requests blocked on the tab's current page.
@@ -66,12 +67,50 @@ impl WebEvent {
     pub fn tab(&self) -> Option<TabId> {
         use WebEvent::*;
         match self {
-            SearchSelection(t, _) | BackToTab(t) | Article(t) | Reading(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) | Zoom(t, _) => Some(*t),
+            BackToTab(t) | Article(t) | Reading(t, _) | Video(t, _) | Title(t, _) | Address(t, _) | Loading(t, _) | Color(t, _) | Blocked(t, _) | Icon(t, _) | Found(t, ..) | Visited(t, _) | Zoom(t, _) => Some(*t),
             History { tab, .. } | LoginAsk(tab, _) | LoginClose(tab) | Leave(tab) | AddExtension(tab) | LoginUsed(tab, _) => Some(*tab),
             Popup(t, ..) => Some(*t),
-            Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) => None,
+            Download(_) | DownloadsLost | ExtensionFailed(_) | Account(_) | Key(..) | EngineMissing(_) | PageMenu(..) => None,
         }
     }
+}
+
+/// A line of the menu for a right-clicked page; no name: a divider.
+#[derive(Clone)]
+pub struct PageItem {
+    pub label: String,
+    pub key: String,
+    pub checked: bool,
+    pub does: PageDoes,
+}
+
+#[derive(Clone)]
+pub enum PageDoes {
+    /// One of the engine's own commands.
+    Command(i32),
+    /// Search the web for the marked text.
+    Search(String),
+}
+
+/// A Windows menu name without its underline marks: "&Copy" → "Copy", "R&&D" → "R&D".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plain_label(label: &str) -> String {
+    label.replace("&&", "\u{0}").replace('&', "").replace('\u{0}', "&")
+}
+
+/// No divider first, last or twice in a row.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tidy_items(items: Vec<PageItem>) -> Vec<PageItem> {
+    let mut out: Vec<PageItem> = Vec::new();
+    for item in items {
+        if !item.label.is_empty() || out.last().is_some_and(|l| !l.label.is_empty()) {
+            out.push(item);
+        }
+    }
+    if out.last().is_some_and(|l| l.label.is_empty()) {
+        out.pop();
+    }
+    out
 }
 
 /// A login box on a page.
@@ -154,11 +193,12 @@ pub use imp::*;
 
 #[cfg(windows)]
 mod imp {
-    use super::{data_dir, Download, LoginBox, PopupId, PxRect, WebEvent};
+    use super::{data_dir, plain_label, tidy_items, Download, LoginBox, PageDoes, PageItem, PopupId, PxRect, WebEvent};
     use crate::blocker::{self, Blocker};
     use crate::pages::{self, Problem};
     use aero_core::address::display_parts;
     use aero_core::logins::safe_origin;
+    use aero_core::settings::Appearance;
     use aero_core::tabs::TabId;
     use eframe::egui;
     use std::cell::{Cell, RefCell};
@@ -169,7 +209,7 @@ mod imp {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::*;
     use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
     use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_ALL, STREAM_SEEK_SET};
 
@@ -265,6 +305,8 @@ mod imp {
         RendererGone(TabId),
         BrowserGone,
         Media(TabId, u8),
+        /// The same from a frame in the page (its number); 0 also once it's gone or loads something else.
+        FrameMedia(TabId, u64, Option<ICoreWebView2Frame2>, u8),
         Audio(TabId, bool),
         Popup(TabId, PopupId, String, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral),
     }
@@ -283,9 +325,14 @@ mod imp {
         cert_stopped: RefCell<HashSet<TabId>>,
         /// Extensions the engine should have, and whether each is on. `None`: never had any.
         extensions: RefCell<Option<Vec<(String, bool)>>>,
+        /// The right-click the engine is waiting to hear about.
+        menu: RefCell<Option<(ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral)>>,
+        /// Aero's light or dark, which pages are told to prefer.
+        appearance: Cell<Appearance>,
         /// Ctrl+E opens a side panel.
         side_key: Cell<bool>,
         next_popup: Cell<u64>,
+        next_frame: Cell<u64>,
         next_download: Cell<u64>,
         /// Downloads still running, and the tab each came from.
         downloads: RefCell<HashMap<u64, (TabId, ICoreWebView2DownloadOperation)>>,
@@ -327,12 +374,21 @@ mod imp {
         bounds: Option<PxRect>,
         hidden_since: Instant,
         capture: u8,
+        /// Frames in the page using the microphone, camera or screen now.
+        frames: HashMap<u64, (ICoreWebView2Frame2, u8)>,
         audible: bool,
         suspended: bool,
         /// The global blocking setting changed since this page was loaded.
         reload_for_blocking: bool,
         /// The address and problem of the Aero page now showing instead of the site.
         problem: Option<(String, Problem)>,
+    }
+
+    impl View {
+        /// What the page and its frames use now: 1 microphone, 2 camera, 4 screen.
+        fn capturing(&self) -> u8 {
+            self.frames.values().fold(self.capture, |all, f| all | f.1)
+        }
     }
 
     pub struct Web {
@@ -389,8 +445,11 @@ mod imp {
                 cert_ok: RefCell::default(),
                 cert_stopped: RefCell::default(),
                 extensions: RefCell::default(),
+                menu: RefCell::new(None),
+                appearance: Cell::default(),
                 side_key: Cell::new(false),
                 next_popup: Cell::new(1),
+                next_frame: Cell::new(1),
                 next_download: Cell::new(1),
                 downloads: RefCell::default(),
             });
@@ -520,6 +579,9 @@ mod imp {
             if !self.private.contains(&tab) && !std::mem::replace(&mut self.extensions_set, true) {
                 let _ = unsafe { give_extensions(&self.shared, &webview) };
             }
+            if !self.private.contains(&tab) && forget_file().exists() {
+                let _ = unsafe { forget_visits(&webview) };
+            }
             unsafe {
                 let _ = controller.SetIsVisible(false);
                 match pending {
@@ -545,6 +607,7 @@ mod imp {
                 bounds: None,
                 hidden_since: Instant::now(),
                 capture: 0,
+                frames: HashMap::new(),
                 audible: false,
                 suspended: false,
                 reload_for_blocking: false,
@@ -577,6 +640,14 @@ mod imp {
             }
             self.shared.page.borrow_mut().remove(&tab);
             self.shared.blocked.borrow_mut().remove(&tab);
+        }
+
+        /// Clears the engine's own record of the pages you've opened: at once, or when it next starts if it's off.
+        pub fn forget_history(&self) {
+            let _ = std::fs::write(forget_file(), "");
+            if let Some((_, v)) = self.views.iter().find(|(tab, _)| !self.private.contains(tab)) {
+                let _ = unsafe { forget_visits(&v.webview) };
+            }
         }
 
         /// Keeps a background tab drawn, as an extension works in it.
@@ -735,7 +806,7 @@ mod imp {
                         v.hidden_since = now;
                     }
                     // Only background tabs sleep, and not while an extension's panel works on them.
-                    if active == Some(tab) || v.capture != 0 || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab) {
+                    if active == Some(tab) || v.capturing() != 0 || self.sides.iter().any(|(s, of)| *s == tab || of.page == tab) {
                         continue;
                     }
                     let hidden = now - v.hidden_since;
@@ -808,12 +879,18 @@ mod imp {
                                 .filter(|u| u.starts_with("data:")).cloned().unwrap_or_else(|| "about:blank".to_owned()),
                             _ => {
                                 self.shared.page.borrow_mut().insert(tab, url.clone());
+                                // A site can go to another of its pages without loading one: the boxes hidden change too.
+                                if !self.private.contains(&tab) { self.tell_hidden(tab, &url); }
                                 url
                             }
                         };
                         out.push(WebEvent::Address(tab, url));
                     }
                     Note::Media(tab, bits) => if let Some(v) = self.views.get_mut(&tab) { v.capture = bits; },
+                    Note::FrameMedia(tab, id, frame, bits) => if let Some(v) = self.views.get_mut(&tab) {
+                        v.frames.remove(&id);
+                        if let Some(frame) = frame.filter(|_| bits != 0) { v.frames.insert(id, (frame, bits)); }
+                    },
                     Note::Audio(tab, audible) => if let Some(v) = self.views.get_mut(&tab) { v.audible = audible; },
                     Note::Started(tab) => {
                         out.push(WebEvent::Loading(tab, true));
@@ -824,8 +901,9 @@ mod imp {
                     Note::Finished(tab, ..) if self.sides.get(&tab).is_some_and(|s| !s.found) => self.find_page(tab),
                     Note::Ready(tab) if self.sides.get(&tab).is_some_and(|s| !s.found) => {}
                     Note::Content(tab) => {
-                        if let Some(v) = self.views.get_mut(&tab) { v.capture = 0; }
                         if let Some(v) = self.views.get_mut(&tab) {
+                            v.capture = 0;
+                            v.frames.clear();
                             v.content_at = Some(Instant::now());
                             self.shared.ctx.request_repaint_after(SHOW_AFTER);
                         }
@@ -969,9 +1047,9 @@ mod imp {
             let ids: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
             let Some(page) = self.shared.page.borrow().get(&tab).cloned() else { return };
             let blocker = self.shared.blocker.borrow();
-            let mut css = if first { blocker.hidden_css(&page) } else { String::new() };
-            css += &blocker.cosmetic_css(&page, &classes, &ids, first);
+            let css = blocker.cosmetic_css(&page, &classes, &ids, first);
             drop(blocker);
+            if first { self.tell_hidden(tab, &page); }
             let (Some(v), false) = (self.views.get(&tab), css.is_empty()) else { return };
             let script = format!(
                 "(()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}})()",
@@ -1042,10 +1120,7 @@ mod imp {
 
         /// Fills in the login box that was clicked, if the tab is still on `origin`.
         pub fn fill_login(&self, tab: TabId, origin: &str, user: &str, password: &str) {
-            let Some(v) = self.views.get(&tab) else { return };
-            let mut p = PWSTR::null();
-            let here = unsafe { v.webview.Source(&mut p) }.ok().and_then(|()| safe_origin(&take_pwstr(p)));
-            if here.as_deref() == Some(origin) {
+            if let Some(v) = self.shows(tab, origin) {
                 let json = format!("{{\"fill\":[{},{}],\"origin\":{}}}", js_string(user), js_string(password), js_string(origin));
                 let _ = unsafe { v.webview.PostWebMessageAsJson(&HSTRING::from(json)) };
             }
@@ -1059,7 +1134,7 @@ mod imp {
         }
 
         pub fn status(&self, tab: TabId) -> (u8, bool, bool) {
-            self.views.get(&tab).map_or((0, false, true), |v| (v.capture, v.audible, false))
+            self.views.get(&tab).map_or((0, false, true), |v| (v.capturing(), v.audible, false))
         }
 
         pub fn cancel_download(&self, id: u64) {
@@ -1067,11 +1142,84 @@ mod imp {
             if let Some(op) = op { let _ = unsafe { op.Cancel() }; }
         }
 
+        /// Runs the picked command of a page's right-click menu, or none.
+        pub fn page_menu(&self, pick: Option<i32>) {
+            if let Some((args, waiting)) = self.shared.menu.take() {
+                unsafe {
+                    if let Some(id) = pick {
+                        let _ = args.SetSelectedCommandId(id);
+                    }
+                    let _ = waiting.Complete();
+                }
+            }
+        }
+
+        /// A point in the tab's page as a point on the screen, in physical pixels.
+        pub fn on_screen(&self, tab: TabId, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+            let v = self.views.get(&tab)?;
+            let b = v.bounds?;
+            Some(crate::platform::on_screen(v.parent, b.x + x, b.y + y))
+        }
+
         pub fn script(&self, tab: TabId, code: &str) {
             if let Some(v) = self.views.get(&tab) {
                 let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                 let _ = unsafe { v.webview.ExecuteScript(&HSTRING::from(code), &done) };
             }
+        }
+
+        /// Stops the microphone, camera and screen sharing in the page and its frames.
+        pub fn stop_sharing(&self, tab: TabId) {
+            const STOP: &str = "window.dispatchEvent(new Event('aero-stop-media'))";
+            self.script(tab, STOP);
+            for (frame, _) in self.views.get(&tab).into_iter().flat_map(|v| v.frames.values()) {
+                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = unsafe { frame.ExecuteScript(&HSTRING::from(STOP), &done) };
+            }
+        }
+
+        /// Whether the tab still shows a page of `origin`.
+        fn shows(&self, tab: TabId, origin: &str) -> Option<&View> {
+            let v = self.views.get(&tab)?;
+            let mut p = PWSTR::null();
+            unsafe { v.webview.Source(&mut p) }.ok()?;
+            (safe_origin(&take_pwstr(p)).as_deref() == Some(origin)).then_some(v)
+        }
+
+        /// The site has to ask again for everything you allowed it or refused it.
+        pub fn reset_permissions(&self, tab: TabId, origin: &str) -> bool {
+            let profile = self.shows(tab, origin).and_then(|v| unsafe { v.webview.cast::<ICoreWebView2_13>().ok()?.Profile().ok()?.cast::<ICoreWebView2Profile4>().ok() });
+            let Some(profile) = profile else { return false };
+            [
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+                COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+                COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
+                COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+                COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
+                COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+                COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT,
+            ].into_iter().fold(true, |ok, kind| {
+                let done = SetPermissionStateCompletedHandler::create(Box::new(|result| {
+                    if result.is_err() { crate::platform::message("Site permissions", "A permission couldn't be reset."); }
+                    Ok(())
+                }));
+                unsafe { profile.SetPermissionState(kind, &HSTRING::from(origin), COREWEBVIEW2_PERMISSION_STATE_DEFAULT, &done) }.is_ok() && ok
+            })
+        }
+
+        /// Clears the site's cookies and everything it stored.
+        pub fn clear_site_data(&self, tab: TabId, origin: &str) -> bool {
+            let args = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
+                if result.is_err() { crate::platform::message("Site data", "The site's data couldn't be cleared."); }
+                Ok(())
+            }));
+            self.shows(tab, origin).is_some_and(|v| unsafe { v.webview.CallDevToolsProtocolMethod(w!("Storage.clearDataForOrigin"), &HSTRING::from(args), &done) }.is_ok())
         }
 
         pub fn muted(&self, tab: TabId) -> bool {
@@ -1153,6 +1301,15 @@ mod imp {
             }
         }
 
+        /// Pages, and Aero's error pages, prefer the same light or dark as Aero; open ones change at once.
+        pub fn set_appearance(&self, to: Appearance) {
+            if self.shared.appearance.replace(to) != to {
+                for v in self.views.values() {
+                    let _ = unsafe { give_appearance(to, &v.webview) };
+                }
+            }
+        }
+
         /// Which extensions there are, and whether each is on. The engine gets them with its first page.
         pub fn set_extensions(&mut self, wanted: Vec<(String, bool)>) {
             *self.shared.extensions.borrow_mut() = Some(wanted);
@@ -1182,6 +1339,12 @@ mod imp {
         /// Reading mode on or off; `style` is the reading look as JSON.
         pub fn read(&self, tab: TabId, style: &str) {
             self.tell_page(tab, &format!("\"read\":{style}"));
+        }
+
+        /// Gives the page script the boxes you hid on this page.
+        fn tell_hidden(&self, tab: TabId, page: &str) {
+            let css = self.shared.blocker.borrow().hidden_css(page);
+            self.tell_page(tab, &format!("\"hidden\":{}", js_string(&css)));
         }
 
         /// A message for the page script, naming the page's origin so it lands only on that page.
@@ -1220,6 +1383,72 @@ mod imp {
                 let _ = unsafe { v.controller.Close() };
             }
         }
+    }
+
+    /// There while "Clear history" still has to reach the engine, which has to be running for it.
+    fn forget_file() -> std::path::PathBuf {
+        data_dir().join("forget-history")
+    }
+
+    unsafe fn forget_visits(webview: &ICoreWebView2) -> windows::core::Result<()> {
+        let profile: ICoreWebView2Profile2 = webview.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0;
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(|result| {
+            result?;
+            let _ = std::fs::remove_file(forget_file());
+            Ok(())
+        }));
+        profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(kinds), &done)
+    }
+
+    /// Hears when a frame (and the frames in it) uses the microphone, camera or screen. Nothing else is taken from frames.
+    unsafe fn watch_frame(shared: &Rc<Shared>, tab: TabId, frame: &ICoreWebView2Frame) -> windows::core::Result<()> {
+        let id = shared.next_frame.replace(shared.next_frame.get() + 1);
+        let say = move |s: &Rc<Shared>, frame: Option<ICoreWebView2Frame>, bits: u8| {
+            s.note(Note::FrameMedia(tab, id, frame.and_then(|f| f.cast().ok()), bits));
+        };
+        let mut token = 0;
+        let s = shared.clone();
+        frame.add_Destroyed(&FrameDestroyedEventHandler::create(Box::new(move |f, _| {
+            say(&s, f, 0);
+            Ok(())
+        })), &mut token)?;
+        let frame2: ICoreWebView2Frame2 = frame.cast()?;
+        let s = shared.clone();
+        frame2.add_ContentLoading(&FrameContentLoadingEventHandler::create(Box::new(move |f, _| {
+            say(&s, f, 0);
+            Ok(())
+        })), &mut token)?;
+        let s = shared.clone();
+        frame2.add_WebMessageReceived(&FrameWebMessageReceivedEventHandler::create(Box::new(move |f, args| {
+            let mut p = PWSTR::null();
+            if args.is_some_and(|a| a.TryGetWebMessageAsString(&mut p).is_ok()) {
+                if let Some(bits) = media_bits(&take_pwstr(p)) {
+                    say(&s, f, bits);
+                }
+            }
+            Ok(())
+        })), &mut token)?;
+        let s = shared.clone();
+        frame.cast::<ICoreWebView2Frame7>()?.add_FrameCreated(&FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let _ = watch_frame(&s, tab, &args.Frame()?);
+            }
+            Ok(())
+        })), &mut token)
+    }
+
+    /// "media:3", what the page script says is in use: 1 microphone, 2 camera, 4 screen.
+    fn media_bits(msg: &str) -> Option<u8> {
+        msg.strip_prefix("media:")?.parse().ok().filter(|n| *n <= 7)
+    }
+
+    unsafe fn give_appearance(to: Appearance, webview: &ICoreWebView2) -> windows::core::Result<()> {
+        webview.cast::<ICoreWebView2_13>()?.Profile()?.SetPreferredColorScheme(match to {
+            Appearance::System => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+            Appearance::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            Appearance::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        })
     }
 
     /// Adds, removes and switches the engine's extensions until they match `shared.extensions`.
@@ -1276,6 +1505,38 @@ mod imp {
         profile.GetBrowserExtensions(&have)
     }
 
+    /// The engine's menu for a right-click, read into Aero's lines. Items that can't be used now are
+    /// left out, and what's in a submenu is listed in its place.
+    unsafe fn page_items(list: &ICoreWebView2ContextMenuItemCollection, out: &mut Vec<PageItem>) -> windows::core::Result<()> {
+        let divider = || PageItem { label: String::new(), key: String::new(), checked: false, does: PageDoes::Command(0) };
+        let mut count = 0;
+        list.Count(&mut count)?;
+        for i in 0..count {
+            let item = list.GetValueAtIndex(i)?;
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+            item.Kind(&mut kind)?;
+            let (mut on, mut checked, mut id) = (BOOL(0), BOOL(0), 0);
+            item.IsEnabled(&mut on)?;
+            if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+                out.push(divider());
+            } else if !on.as_bool() {
+                continue;
+            } else if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU {
+                out.push(divider());
+                page_items(&item.Children()?, out)?;
+                out.push(divider());
+            } else {
+                let (mut label, mut key) = (PWSTR::null(), PWSTR::null());
+                item.Label(&mut label)?;
+                item.ShortcutKeyDescription(&mut key)?;
+                item.IsChecked(&mut checked)?;
+                item.CommandId(&mut id)?;
+                out.push(PageItem { label: plain_label(&take_pwstr(label)), key: take_pwstr(key), checked: checked.as_bool(), does: PageDoes::Command(id) });
+            }
+        }
+        Ok(())
+    }
+
     /// Settings and event handlers for a new page.
     unsafe fn wire(
         shared: &Rc<Shared>,
@@ -1290,26 +1551,38 @@ mod imp {
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 24, G: 24, B: 26 });
             }
-        } else if let (Ok(w11), Ok(e9)) = (webview.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
+        }
+        if let Ok(w11) = webview.cast::<ICoreWebView2_11>() {
+            // Aero draws the menu; if anything about it can't be read, the engine shows its own.
             let s = shared.clone();
             let menu = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                let mut items = Vec::new();
                 let target = args.ContextMenuTarget()?;
                 let mut selected = BOOL(0);
                 target.HasSelection(&mut selected)?;
-                if !selected.as_bool() { return Ok(()); }
-                let mut text = PWSTR::null();
-                target.SelectionText(&mut text)?;
-                let query: String = take_pwstr(text).trim().chars().take(2048).collect();
-                if query.is_empty() { return Ok(()); }
-                let item = e9.CreateContextMenuItem(w!("Search the web for selection"), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
-                let s = s.clone();
-                let clicked = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                    s.note(Note::App(WebEvent::SearchSelection(tab, query.clone())));
-                    Ok(())
-                }));
-                item.add_CustomItemSelected(&clicked, &mut 0)?;
-                args.MenuItems()?.InsertValueAtIndex(0, &item)
+                if selected.as_bool() {
+                    let mut text = PWSTR::null();
+                    target.SelectionText(&mut text)?;
+                    let query: String = take_pwstr(text).trim().chars().take(2048).collect();
+                    if !query.is_empty() {
+                        items.push(PageItem { label: "Search the web for selection".into(), key: String::new(), checked: false, does: PageDoes::Search(query) });
+                    }
+                }
+                page_items(&args.MenuItems()?, &mut items)?;
+                items = tidy_items(items);
+                if items.is_empty() {
+                    return Ok(());
+                }
+                let mut at = POINT::default();
+                args.Location(&mut at)?;
+                let waiting = args.GetDeferral()?;
+                args.SetHandled(true)?;
+                if let Some((_, old)) = s.menu.replace(Some((args, waiting))) {
+                    let _ = old.Complete();
+                }
+                s.note(Note::App(WebEvent::PageMenu(tab, (at.x, at.y), items)));
+                Ok(())
             }));
             let _ = w11.add_ContextMenuRequested(&menu, &mut token);
         }
@@ -1331,12 +1604,21 @@ mod imp {
             }));
             let _ = w.add_IsDocumentPlayingAudioChanged(&h, &mut token);
         }
+        let _ = give_appearance(shared.appearance.get(), webview);
         // Offer to save passwords and fill in forms, like any browser.
         if let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile6>()) {
             // Aero saves passwords itself. What the engine saved before still fills in.
             let _ = profile.SetIsPasswordAutosaveEnabled(false);
             let _ = profile.SetIsGeneralAutofillEnabled(true);
         }
+        let s = shared.clone();
+        let h = FrameCreatedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let _ = watch_frame(&s, tab, &args.Frame()?);
+            }
+            Ok(())
+        }));
+        webview.cast::<ICoreWebView2_4>()?.add_FrameCreated(&h, &mut token)?;
         let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
         webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(PAGE_SCRIPT), &added)?;
 
@@ -1521,7 +1803,7 @@ mod imp {
                     let src = take_pwstr(src);
                     let host = display_parts(&src).0;
                     let google = src.starts_with("https://") && (host == "google.com" || host.ends_with(".google.com"));
-                    if let Some(bits) = msg.strip_prefix("media:").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n <= 7) {
+                    if let Some(bits) = media_bits(&msg) {
                         s.note(Note::Media(tab, bits));
                     } else if let Some(used) = msg.strip_prefix("used:") {
                         let used = serde_json::from_str::<[String; 2]>(used).ok().filter(|u| u.iter().all(|t| t.len() <= 1000 && !t.contains(char::is_control)));
@@ -1785,6 +2067,7 @@ mod imp_stub {
         pub fn has(&self, _tab: TabId) -> bool { false }
         pub fn side_key(&self, _on: bool) {}
         pub fn keep(&mut self, _tab: TabId, _: TabId) {}
+        pub fn forget_history(&self) {}
         pub fn chat(&self, _: TabId) -> bool { false }
         pub fn open_chat(&mut self, _: isize, _: TabId, _: TabId, _: &str) {}
         pub fn open_side(&mut self, _parent: isize, _side: TabId, _page: TabId, _ext: &crate::extensions::Side) {}
@@ -1796,6 +2079,11 @@ mod imp_stub {
         pub fn status(&self, _: TabId) -> (u8, bool, bool) { (0, false, false) }
         pub fn cancel_download(&self, _: u64) {}
         pub fn script(&self, _: TabId, _: &str) {}
+        pub fn page_menu(&self, _: Option<i32>) {}
+        pub fn on_screen(&self, _: TabId, _: (i32, i32)) -> Option<(i32, i32)> { None }
+        pub fn stop_sharing(&self, _: TabId) {}
+        pub fn reset_permissions(&self, _: TabId, _: &str) -> bool { false }
+        pub fn clear_site_data(&self, _: TabId, _: &str) -> bool { false }
         pub fn muted(&self, _: TabId) -> bool { false }
         pub fn mute(&self, _: TabId, _: bool) {}
         pub fn zoom(&self, _: TabId, _: u32) -> Option<u32> {
@@ -1820,6 +2108,7 @@ mod imp_stub {
         pub fn hidden_count(&self, _url: &str) -> usize { 0 }
         pub fn show_hidden(&mut self, _tab: TabId, _url: &str) {}
         pub fn set_blocking(&mut self, _on: bool) {}
+        pub fn set_appearance(&self, _to: aero_core::settings::Appearance) {}
         pub fn helpers(&self) -> Vec<u32> {
             Vec::new()
         }
@@ -1832,6 +2121,14 @@ pub use imp_stub::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_menu_has_no_stray_dividers_or_marks() {
+        let item = |l: &str| PageItem { label: plain_label(l), key: String::new(), checked: false, does: PageDoes::Command(1) };
+        let names = |l: &[&str]| tidy_items(l.iter().map(|l| item(l)).collect()).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(names(&["", "&Copy", "", "", "R&&D", ""]), ["Copy", "", "R&D"]);
+        assert!(names(&["", ""]).is_empty());
+    }
 
     #[test]
     fn page_shortcuts_map_to_aero_keys() {

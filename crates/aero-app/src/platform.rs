@@ -346,6 +346,14 @@ pub fn mouse_pressed() -> bool {
     false
 }
 
+/// A point in the window as a point on the screen, in physical pixels.
+#[cfg(windows)]
+pub fn on_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+    let mut p = windows_sys::Win32::Foundation::POINT { x, y };
+    unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd as _, &mut p) };
+    (p.x, p.y)
+}
+
 /// Where the mouse is on the screen, in physical pixels.
 #[cfg(windows)]
 pub fn mouse() -> (i32, i32) {
@@ -664,19 +672,46 @@ unsafe extern "system" fn edge_window(hwnd: windows_sys::Win32::Foundation::HWND
 #[cfg(not(windows))]
 pub fn resize_edges(_hwnd: isize, _edge: Option<i32>) {}
 
-/// A plain Windows message box, for problems Aero can't show in its own window.
+/// Notices waiting to be shown in Aero's own window, while Aero is running (`main.rs` sets it).
+pub static NOTICES: std::sync::Mutex<Option<(eframe::egui::Context, Vec<(String, String)>)>> = std::sync::Mutex::new(None);
+
+/// Hands a notice to the running Aero. False when it isn't running (the installer).
+#[cfg(windows)]
+fn notice(title: &str, text: &str) -> bool {
+    let mut waiting = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((ctx, list)) = waiting.as_mut() else { return false };
+    let new = (title.to_owned(), text.to_owned());
+    if !list.contains(&new) {
+        list.push(new);
+    }
+    ctx.request_repaint();
+    true
+}
+
+/// Says what went wrong, in Aero's own window; in a plain Windows message box if Aero isn't running.
 #[cfg(windows)]
 pub fn message(title: &str, text: &str) {
+    if !notice(title, text) {
+        plain_message(title, text);
+    }
+}
+
+/// A plain Windows message box, for when Aero can't draw anything itself.
+#[cfg(windows)]
+pub fn plain_message(title: &str, text: &str) {
     message_box(title, text, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING);
 }
 
-/// A plain Windows message box with good news (the installer's).
+/// The same with good news.
 #[cfg(windows)]
 pub fn info(title: &str, text: &str) {
+    if notice(title, text) {
+        return;
+    }
     message_box(title, text, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION);
 }
 
-/// A Yes/No question; true for Yes.
+/// The installer's Yes/No question; true for Yes. Aero itself asks in its own window (`Aero::ask`).
 #[cfg(windows)]
 pub fn ask(title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
@@ -971,23 +1006,6 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub fn menu(hwnd: isize, labels: &[&str]) -> usize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() { return 0; }
-        for (i, label) in labels.iter().enumerate() {
-            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
-            AppendMenuW(menu, if label.is_empty() { MF_GRAYED } else { MF_STRING }, i+1, wide.as_ptr());
-        }
-        let (x, y) = mouse();
-        let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, 0, hwnd as _, std::ptr::null());
-        DestroyMenu(menu);
-        result as usize
-    }
-}
-
-#[cfg(windows)]
 pub fn clipboard_text(hwnd: isize) -> Option<String> {
     use windows_sys::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
@@ -1005,7 +1023,9 @@ pub fn clipboard_text(hwnd: isize) -> Option<String> {
     }
 }
 #[cfg(not(windows))]
-pub fn menu(_: isize, _: &[&str]) -> usize { 0 }
+pub fn plain_message(title: &str, text: &str) {
+    message(title, text);
+}
 #[cfg(not(windows))]
 pub fn clipboard_text(_: isize) -> Option<String> { None }
 

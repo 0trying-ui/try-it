@@ -1,5 +1,5 @@
-// Checks how Aero finds, fills and reports logins, on sample forms in a real (headless) Edge or Chrome.
-// Nothing to install: node crates/aero-app/tests/logins.mjs
+// Checks the script Aero adds to every page (logins, the microphone sign, hiding boxes), on sample pages
+// in a real (headless) Edge or Chrome. Nothing to install: node crates/aero-app/tests/page.mjs
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -21,6 +21,11 @@ const FORMS = {
   signup: '<form><input id=u name=email><input id=p type=password autocomplete=new-password></form>',
   search: '<form><input id=u name=q type=text></form>',
   locked: '<form><input id=u name=user value=me style="display:none"><input id=p type=password></form>',
+  call: '<iframe id=frame src=blank></iframe>',
+  blank: '',
+  story: '<div id=text><p>One<p class="wide ad">Advert<p>Three</div>',
+  other: '<div id=text><p>One<p class=wide>Real words<p>Three</div>',
+  deep: '<div></div><div>'.repeat(40) + '<p id=item7>Deep',
 };
 const server = createServer((req, res) => {
   res.setHeader('content-type', 'text/html');
@@ -30,7 +35,8 @@ await new Promise(r => server.once('listening', r));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
 const profile = mkdtempSync(join(tmpdir(), 'aero-logins-'));
-const child = spawn(browser, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+const child = spawn(browser, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run',
+  '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', 'about:blank'], { stdio: 'ignore' });
 const wait = ms => new Promise(r => setTimeout(r, ms));
 let failed = 0;
 try {
@@ -44,14 +50,16 @@ try {
   const waiting = new Map();
   ws.onmessage = e => { const m = JSON.parse(e.data); waiting.get(m.id)?.(m.result); };
   const send = (method, params = {}) => new Promise(r => { waiting.set(++next, r); ws.send(JSON.stringify({ id: next, method, params })); });
-  const run = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+  const run = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result.value;
 
   await send('Page.enable');
   // Aero's side of the bridge, played by the test: what the page posts, and sending it a login.
   const bridge = `window.sent = []; window.chrome ??= {}; chrome.webview = {
     postMessage: m => sent.push(m),
     addEventListener: (_, f) => { (window.heard ||= []).push(f); window.fill = (name, pass, from = location.origin) => window.heard.forEach(h => h({ data: { origin: from, fill: [name, pass] } })); } };`;
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: bridge + script });
+  // A drawing stands in for the screen, so the test never records the real one.
+  const screen = `if (window.MediaDevices) MediaDevices.prototype.getDisplayMedia = async () => document.createElement('canvas').captureStream();`;
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: bridge + screen + script });
 
   const open = async name => {
     await send('Page.navigate', { url: `${origin}/${name}` });
@@ -115,6 +123,52 @@ try {
   await click('p');
   await run(`fill('ann', 'pw')`);
   check('a hidden box is not filled in', await values(), ['me', 'pw']);
+
+  const media = (of = 'window') => run(`${of}.sent.filter(m => m.startsWith('media:')).map(m => +m.slice(6))`);
+  await open('blank');
+  await run(`(async () => {
+    const own = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    const copy = own.clone(), [mic] = own.getAudioTracks(), [cam] = own.getVideoTracks(), twin = mic.clone();
+    mic.stop(); copy.getAudioTracks()[0].stop();
+    window.shared = await navigator.mediaDevices.getDisplayMedia();
+    twin.stop(); cam.stop(); copy.getVideoTracks()[0].stop();
+  })()`);
+  check('the sign follows every copy of the microphone, camera and screen', await media(), [3, 7, 6, 4]);
+  await run(`dispatchEvent(new Event('aero-stop-media'))`);
+  check('Stop sharing stops what is left', [await media(), await run(`shared.getTracks()[0].readyState`)], [[3, 7, 6, 4, 0], 'ended']);
+  await open('blank');
+  await run(`MediaDevices.prototype.getUserMedia.call(navigator.mediaDevices, { audio: true }).then(() => 0)`);
+  check('asking for the microphone the long way round shows too', await media(), [1]);
+  await open('blank');
+  await run(`new Promise(done => navigator.webkitGetUserMedia({ audio: true }, () => done(0), done))`);
+  check('and the old way', await media(), [1]);
+  await open('call');
+  await run(`frame.contentWindow.navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 0)`);
+  check('a frame says so itself', [await media(), await media('frame.contentWindow')], [[], [1]]);
+
+  const say = m => run(`heard.forEach(h => h({ data: { origin: location.origin, ...${JSON.stringify(m)} } }))`);
+  const hide = async sel => {
+    await say({ pick: true });
+    const [x, y] = await run(`(r => [r.x + 5, r.y + r.height / 2])(document.querySelector('${sel}').getBoundingClientRect())`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+    return run(`sent.filter(m => m.startsWith('hide:')).pop()?.slice(5)`);
+  };
+  const shown = sel => run(`document.querySelector('${sel}').offsetHeight > 0`);
+  const chip = text => run(`document.documentElement.textContent.includes('${text}')`);
+  await open('story');
+  const advert = await hide('.ad');
+  check('a box with a name of its own is hidden on the site by it', [advert, await shown('.ad'), await chip('Hidden on this site')], ['p.wide.ad', false, true]);
+  const first = await hide('p');
+  check('one without goes by its place, for this page', [first, await shown('p'), await chip('Hidden on this page')], ['#text>p:nth-of-type(1)', false, true]);
+  await say({ hidden: '' });
+  check('going to another page of the site shows them again', [await shown('p'), await shown('.ad')], [true, true]);
+  await open('other');
+  await say({ hidden: `${advert}{display:none!important}` });
+  check('and what was hidden by name hides nothing else', await shown('.wide'), true);
+  await open('deep');
+  const deep = await hide('p');
+  check('a box deep in the page is short enough to keep', [deep.length > 300 && deep.length <= 2000, await run(`document.querySelectorAll('${deep}').length`), await shown('p')], [true, 1, false]);
   ws.close();
 } finally {
   child.kill();

@@ -859,9 +859,9 @@ fn panel_with<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Opt
         .with_always_on_top();
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of((WINDOW.get(), title)), builder, |ui, _| {
         let pal = t::Palette::for_theme(ctx.theme());
-        // Settings is frosted glass where Windows has it (design A of settings-apple-variants.png),
+        // Settings, passwords and extensions are frosted glass where Windows has it (design A of settings-apple-variants.png),
         // with Windows' own 8 px corners so no Mica shows outside the painted ones.
-        let glass = title == SETTINGS_TITLE && crate::platform::glass_panel(title, t::luminance(pal.row) < 0.4);
+        let glass = [SETTINGS_TITLE, PASSWORDS_TITLE, EXTENSIONS_TITLE].contains(&title) && crate::platform::glass_panel(title, t::luminance(pal.row) < 0.4);
         let (fill, corner) = if glass { (pal.row.gamma_multiply(0.72), 8) } else { (pal.row, 16) };
         ui.painter().rect(ui.max_rect().shrink(0.5), corner, fill, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (esc, focused) = ui.input(|i| (i.key_pressed(Key::Escape), i.viewport().focused.unwrap_or(false)));
@@ -898,11 +898,13 @@ fn panel_with<R>(ctx: &egui::Context, title: &str, toolbar: Rect, work_area: Opt
     })
 }
 
+const SETTINGS_TITLE: &str = "Aero settings";
+const PASSWORDS_TITLE: &str = "Aero passwords";
+const EXTENSIONS_TITLE: &str = "Aero extensions";
+
 /// Aero's settings. Changes to `s` show at once.
 /// `picture` is the least darkening yours needs, if you have one.
 /// Returns what was clicked, and whether the panel has the keyboard.
-const SETTINGS_TITLE: &str = "Aero settings";
-
 pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, s: &mut Settings, picture: Option<f32>) -> (Option<Setting>, bool) {
     let least = picture.unwrap_or(0.0);
     let picture = picture.is_some();
@@ -924,15 +926,9 @@ pub fn settings_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect
         };
         let key = uid("settings-category");
         let mut category = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Settings").font(t::semibold(15.0)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let x = ui.add(egui::Button::new(egui::RichText::new("×").font(t::regular(18.0)).color(pal.dim)).frame(false));
-                if x.on_hover_text("Close settings").clicked() {
-                    click = Some(Setting::Close);
-                }
-            });
-        });
+        if panel_title(ui, pal, "Settings") {
+            click = Some(Setting::Close);
+        }
         let names = ["Appearance", "Browsing", "Privacy"];
         segmented(ui, pal, &mut category, &names, true, true);
         ui.data_mut(|d| d.insert_temp(key, category));
@@ -1165,7 +1161,8 @@ fn track_slider(ui: &mut Ui, pal: &t::Palette, name: &str, value: &mut f32, rang
     }
 }
 
-/// An on/off switch with its words on the left, across the whole width.
+/// An on/off switch with its words on the left, across the whole width; without them where there's no
+/// room (`label` is still what a screen reader says).
 fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
     // 28 high, or a card's row height.
     let h = ui.spacing().interact_size.y.max(28.0);
@@ -1176,7 +1173,12 @@ fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
     let p = ui.painter();
-    p.text(r.left_center(), Align2::LEFT_CENTER, label, t::regular(13.0), pal.text);
+    let mut job = LayoutJob::single_section(label.to_owned(), TextFormat { font_id: t::regular(13.0), color: pal.text, ..Default::default() });
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 38.0);
+    if r.width() > 38.0 {
+        let name = p.layout_job(job);
+        p.galley(Pos2::new(r.left(), r.center().y - name.size().y / 2.0), name, pal.text);
+    }
     let k = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let track = Rect::from_center_size(Pos2::new(r.right() - 15.0, r.center().y), Vec2::new(30.0, 18.0));
     p.rect_filled(track, 9, lerp_color(pal.tile_active, pal.text, k));
@@ -1185,6 +1187,31 @@ fn switch(ui: &mut Ui, pal: &t::Palette, on: &mut bool, label: &str) {
     }
     let knob = Pos2::new(egui::lerp(track.left() + 9.0..=track.right() - 9.0, k), track.center().y);
     p.circle_filled(knob, 6.0, lerp_color(pal.dim, pal.row, k));
+}
+
+/// The top of a panel: its name, and a plain × at the right end. True when the × was clicked.
+fn panel_title(ui: &mut Ui, pal: &t::Palette, name: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(name).font(t::semibold(15.0)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(r, 6, pal.active);
+            }
+            let (c, s) = (r.center(), Stroke::new(1.2, if resp.hovered() { pal.text } else { pal.dim }));
+            ui.painter().line_segment([c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)], s);
+            ui.painter().line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], s);
+            resp.clicked()
+        }).inner
+    }).inner
+}
+
+/// The highlight under the pointer (or the arrow keys) in Aero's menus and lists, and what it lies
+/// on, as in menu B of menu-variants.png: a grey that's easy to tell apart, in both themes.
+fn list_colors(pal: &t::Palette) -> (Color32, Color32) {
+    if t::luminance(pal.row) < 0.4 { (pal.pill, pal.tile) } else { (pal.row, pal.active) }
 }
 
 /// Rows grouped on one soft rounded card, 40 high, a [`hairline`] between them.
@@ -1251,7 +1278,7 @@ pub enum PasswordClick {
 
 /// Your saved passwords, like [`settings_panel`].
 pub fn passwords_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, p: &mut Passwords) -> (Option<PasswordClick>, bool) {
-    let (click, esc, focused) = panel(ctx, "Aero passwords", toolbar, work_area, 440.0, true, |ui, pal| {
+    let (click, esc, focused) = panel(ctx, PASSWORDS_TITLE, toolbar, work_area, 440.0, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
         let field = |ui: &mut Ui, value: &mut String, hint: &str, hidden: bool| {
@@ -1269,7 +1296,9 @@ pub fn passwords_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rec
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
             resp
         };
-        ui.label(egui::RichText::new("Passwords").font(t::semibold(13.5)));
+        if panel_title(ui, pal, "Passwords") {
+            click = Some(PasswordClick::Close);
+        }
         if !p.note.is_empty() {
             ui.label(text(&p.note).color(pal.dim));
         }
@@ -1277,7 +1306,7 @@ pub fn passwords_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rec
             field(ui, &mut form.origin, "Site, like example.com", false);
             field(ui, &mut form.user, "Name or email", false);
             let last = field(ui, &mut form.password, "Password", !p.shown);
-            ui.checkbox(&mut p.shown, text("Show password"));
+            switch(ui, pal, &mut p.shown, "Show password");
             let enter = last.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let mut cancel = false;
             ui.horizontal(|ui| {
@@ -1376,6 +1405,33 @@ pub fn passwords_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rec
     (click.or(esc.then_some(PasswordClick::Close)), focused)
 }
 
+/// A question (`yes` and "Cancel") or, without `asks`, a notice with just `yes`, in the middle under
+/// the block or the row. `armed` is false at first, so a key or click already on its way doesn't count.
+/// Returns the answer, and whether it has the keyboard.
+#[allow(clippy::too_many_arguments)]
+pub fn dialog(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, title: &str, text: &str, yes: &str, asks: bool, armed: bool) -> (Option<bool>, bool) {
+    let under = Rect::from_center_size(toolbar.center(), Vec2::new(DIALOG_W, toolbar.height()));
+    let (answer, esc, focused) = panel_with(ctx, &format!("Aero: {title}"), under, work_area, DIALOG_W, 460.0, true, |ui, pal| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.add(egui::Label::new(egui::RichText::new(title).font(t::semibold(15.0))).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(text).font(t::regular(13.0)).color(pal.dim)).wrap());
+        ui.add_space(4.0);
+        let mut answer = ui.input(|i| i.key_pressed(Key::Enter)).then_some(true);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(egui::RichText::new(yes).font(t::medium(13.0)).color(pal.row)).fill(pal.text)).clicked() {
+                answer = Some(true);
+            }
+            if asks && ui.button(egui::RichText::new("Cancel").font(t::regular(13.0))).clicked() {
+                answer = Some(false);
+            }
+        });
+        answer
+    });
+    (answer.filter(|_| armed).or(esc.then_some(false)), focused)
+}
+
+const DIALOG_W: f32 = 380.0;
+
 /// The answer to "Save this password?".
 pub enum SaveAnswer {
     Save,
@@ -1391,7 +1447,7 @@ pub fn save_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, l
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
         let title = if update { "Save the new password?" } else { "Save this password?" };
-        ui.label(egui::RichText::new(title).font(t::semibold(13.5)));
+        ui.label(egui::RichText::new(title).font(t::semibold(15.0)));
         let site = display_parts(&l.origin).0;
         let what = if l.user.is_empty() { site } else { format!("{site} · {}", l.user) };
         ui.add(egui::Label::new(text(&what).color(pal.dim)).truncate());
@@ -1433,11 +1489,13 @@ pub enum Store {
 
 /// Your extensions, like [`settings_panel`].
 pub fn extensions_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Rect>, list: &[Extension], store: &Store) -> (Option<ExtensionClick>, bool) {
-    let height = 148.0 + 38.0 * list.len().min(8) as f32 + if matches!(store, Store::None) { 0.0 } else { 40.0 };
-    let (click, esc, focused) = panel(ctx, "Aero extensions", toolbar, work_area, height, true, |ui, pal| {
+    let height = 166.0 + 41.0 * list.len().min(8) as f32 + if matches!(store, Store::None) { 0.0 } else { 40.0 };
+    let (click, esc, focused) = panel(ctx, EXTENSIONS_TITLE, toolbar, work_area, height, true, |ui, pal| {
         let mut click = None;
         let text = |s: &str| egui::RichText::new(s).font(t::regular(13.0));
-        ui.label(egui::RichText::new("Extensions").font(t::semibold(13.5)));
+        if panel_title(ui, pal, "Extensions") {
+            click = Some(ExtensionClick::Close);
+        }
         match store {
             Store::None => {}
             Store::Busy => {
@@ -1450,23 +1508,37 @@ pub fn extensions_panel(ctx: &egui::Context, toolbar: Rect, work_area: Option<Re
                 }
             }
         }
-        for (i, e) in list.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(text("Remove")).clicked() {
-                        click = Some(ExtensionClick::Remove(i));
-                    }
-                    if !e.page.is_empty() && ui.add_enabled(e.on, egui::Button::new(text("Open"))).clicked() {
-                        click = Some(ExtensionClick::Open(i));
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if !list.is_empty() {
+            card(ui, pal, |ui| for (i, e) in list.iter().enumerate() {
+                if i > 0 {
+                    hairline(ui, pal);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let quiet = |s: &str| egui::Button::new(text(s).color(pal.dim)).frame_when_inactive(false).corner_radius(7);
+                        ui.spacing_mut().button_padding.x = 7.0;
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.visuals_mut().widgets.hovered.weak_bg_fill = pal.tile_active;
                         let mut on = e.on;
-                        let tick = ui.checkbox(&mut on, "");
-                        tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, e.on, &e.name));
-                        let name = ui.add(egui::Label::new(text(&e.name)).truncate().sense(Sense::click()));
-                        if tick.changed() || name.clicked() {
+                        ui.scope(|ui| {
+                            ui.set_max_width(30.0);
+                            ui.spacing_mut().interact_size.y = 40.0;
+                            switch(ui, pal, &mut on, &e.name);
+                        });
+                        if on != e.on {
                             click = Some(ExtensionClick::Switch(i));
                         }
+                        ui.add_space(4.0);
+                        ui.spacing_mut().interact_size.y = 28.0;
+                        if ui.add(quiet("Remove")).clicked() {
+                            click = Some(ExtensionClick::Remove(i));
+                        }
+                        if !e.page.is_empty() && ui.add_enabled(e.on, quiet("Open")).clicked() {
+                            click = Some(ExtensionClick::Open(i));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(text(&e.name)).truncate()).on_hover_text(&e.name);
+                        });
                     });
                 });
             });
@@ -1511,7 +1583,8 @@ pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], se
     }
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         let (pal, area) = (t::Palette::for_theme(ctx.theme()), ui.max_rect());
-        ui.painter().rect(area.shrink(0.5), 9, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
+        let (fill, lit) = list_colors(&pal);
+        ui.painter().rect(area.shrink(0.5), 10, fill, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         let (up, down, enter, esc, focused) = ui.input(|i| {
             let k = |k| i.key_pressed(k);
             (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Enter), k(Key::Escape), i.viewport().focused.unwrap_or(false))
@@ -1542,7 +1615,7 @@ pub fn login_list(ctx: &egui::Context, at: Pos2, width: f32, rows: &[String], se
                     resp.scroll_to_me(None);
                 }
                 if resp.hovered() || chosen {
-                    ui.painter().rect_filled(r, 7, pal.hover);
+                    ui.painter().rect_filled(r, 7, lit);
                 }
                 let (c, s) = (Pos2::new(r.left() + 16.0, r.center().y), Stroke::new(1.5, pal.dim));
                 ui.painter().circle_stroke(c, 3.4, s);
@@ -1608,7 +1681,8 @@ pub fn suggestions(ctx: &egui::Context, at: Pos2, width: f32, rows: &[Suggestion
         let panel = ui.max_rect().shrink(SHADOW).translate(Vec2::new(0.0, -6.0 * (1.0 - ease)));
         ui.set_opacity(ease);
         ui.painter().add(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(panel, 12));
-        ui.painter().rect(panel, 12, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        let (fill, lit) = list_colors(&pal);
+        ui.painter().rect(panel, 12, fill, Stroke::new(1.0, pal.line), StrokeKind::Inside);
         let new_tab = ui.input(|i| i.modifiers.command);
         let mut pick = None;
         for (i, row) in rows.iter().enumerate() {
@@ -1617,13 +1691,13 @@ pub fn suggestions(ctx: &egui::Context, at: Pos2, width: f32, rows: &[Suggestion
             let p = ui.painter();
             let hovered = ui.rect_contains_pointer(r);
             if hovered || selected == Some(i) {
-                p.rect_filled(r, 8, pal.hover);
+                p.rect_filled(r, 8, lit);
             }
             if row.command {
                 if !row.when.is_empty() {
                     let key = p.layout_no_wrap(row.when.clone(), t::regular(11.5), pal.dim);
                     let cap = Rect::from_min_size(Pos2::new(r.right() - 10.0 - key.size().x - 12.0, r.center().y - 10.0), Vec2::new(key.size().x + 12.0, 20.0));
-                    p.rect_stroke(cap, 5, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+                    p.rect_stroke(cap, 5, Stroke::new(1.0, pal.dim.gamma_multiply(0.35)), StrokeKind::Inside);
                     p.galley(cap.center() - key.size() / 2.0, key, pal.dim);
                 }
                 p.text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, &row.title, t::regular(13.5), pal.text);
@@ -1964,7 +2038,9 @@ fn address_pill(ui: &mut Ui, r: Rect, st: &ChromeState<'_>, input: &mut String, 
             None => 0.0,
         };
         let host = keep_end(&host, |s| width(s) <= text_r.width() - mark);
-        let left = r.center().x - (width(&host) + mark) / 2.0;
+        // Centred, or pushed left by the marks at the right end.
+        let all = width(&host) + mark;
+        let left = (r.center().x - all / 2.0).min(text_r.right() - all);
         match st.secure {
             Some(true) => {
                 let c = Pos2::new(left + 5.0, r.center().y + 1.5);
@@ -2191,6 +2267,11 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
             continue; // scrolled out of view
         }
         let active = tabs.is_active(tab.id);
+        // Faint at an end with more tabs beyond it, and the more so the more it's cut off.
+        let mut p = p.clone();
+        let beyond = |hidden: f32, near: f32| if near < tab_w { (hidden / 40.0).clamp(0.0, 1.0) } else { 0.0 };
+        let more = beyond(max_scroll - scroll, view.right() - r.right()).max(beyond(scroll, r.left() - view.left()));
+        p.multiply_opacity(hit.width() / r.width() * if active { 1.0 } else { 1.0 - 0.55 * more });
         // Takes drags too, so only the empty row moves the window.
         let resp = ui.interact(hit, uid(("tab", tab.id)), Sense::click_and_drag());
         // By place, not `resp.hovered()`: that ends over the × on top, which would hide it, and flicker.
@@ -2238,7 +2319,7 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
 
         // Title, cut off with "…" when it doesn't fit.
         let text_left = tile.right() + 8.0;
-        let text_right = if show_x { x_rect.left() - 4.0 } else { r.right() - 10.0 };
+        let text_right = if show_x { x_rect.left() - 4.0 } else { r.right() - 10.0 }.min(view.right());
         if text_right - text_left > 12.0 {
             let color = if active { pal.text } else { pal.dim };
             let mut job = LayoutJob::single_section(
@@ -2281,15 +2362,6 @@ fn tabs_row(ui: &mut Ui, inner: Rect, wheel_area: Rect, st: &ChromeState<'_>, ou
         }
     }
 
-    // Fades at the edges where tabs are hidden; they grow in over the first few pixels of scroll.
-    let fade_w = 36.0;
-    let strip_fill = if st.banner.is_some() { Color32::TRANSPARENT } else { pal.row };
-    // Each fade reaches 1px past the clip edge, so no unfaded sliver of a tab shows at the cut.
-    let left = Rect::from_min_max(Pos2::new(view.left() - 1.0, view.top()), Pos2::new(view.left() + fade_w, view.bottom()));
-    let right = Rect::from_min_max(Pos2::new(view.right() - fade_w, view.top()), Pos2::new(view.right() + 1.0, view.bottom()));
-    fade(&p, left, strip_fill.linear_multiply((scroll / fade_w).min(1.0)), true);
-    fade(&p, right, strip_fill.linear_multiply(((max_scroll - scroll) / fade_w).min(1.0)), false);
-
     // "+" new tab button after the last tab; stays at the right end once tabs scroll.
     let plus_left = (view.left() + content_w).min(view.right()) + gap;
     let plus = Rect::from_min_size(Pos2::new(plus_left, inner.top()), Vec2::new(plus_w, inner.height()));
@@ -2331,19 +2403,6 @@ fn side_glow(p: &egui::Painter, row: Rect, pill: Rect, st: &ChromeState<'_>) {
     }
     p.add(m);
     p.rect_filled(Rect::from_min_max(Pos2::new(pill.right(), row.top()), Pos2::new(row.right(), bottom)), 0, to);
-}
-
-/// A horizontal gradient from `color` on one side to see-through on the other.
-fn fade(p: &egui::Painter, r: Rect, color: Color32, solid_left: bool) {
-    let (l, rt) = if solid_left { (color, Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, color) };
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(r.left_top(), l);
-    m.colored_vertex(r.right_top(), rt);
-    m.colored_vertex(r.right_bottom(), rt);
-    m.colored_vertex(r.left_bottom(), l);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    p.add(m);
 }
 
 /// Keyboard shortcuts.
@@ -2618,13 +2677,17 @@ pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem
         let icon = if i.icon.is_some() { 26.0 } else { 0.0 };
         20.0 + icon + w(i.label, 13.5) + if i.key.is_empty() { 0.0 } else { 28.0 + w(i.key, 12.0) } + if i.checked { 24.0 } else { 0.0 }
     }).fold(170.0_f32, f32::max) + 10.0;
-    let height = items.iter().map(|i| if i.label.is_empty() { DIVIDER } else { ROW }).sum::<f32>() + 10.0;
+    let rows_h = items.iter().map(|i| if i.label.is_empty() { DIVIDER } else { ROW }).sum::<f32>();
+    let height = rows_h + 10.0;
     // Opens down and right of the pointer, or the other way where the screen ends.
     let mut min = at;
     if let Some(w) = work {
         if min.x + width > w.right() { min.x = (at.x - width).max(w.left()); }
         if min.y + height > w.bottom() { min.y = (at.y - height).max(w.top()); }
     }
+    // More than the screen holds (a long list of bookmarks) scrolls.
+    let height = height.min(work.map_or(f32::INFINITY, |w| w.height()));
+    if let Some(w) = work { min.y = min.y.min(w.bottom() - height).max(w.top()); }
     let id = egui::ViewportId::from_hash_of((WINDOW.get(), "menu"));
     let builder = egui::ViewportBuilder::default()
         .with_title("Aero menu")
@@ -2643,7 +2706,8 @@ pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem
         ui.set_opacity(ease);
         if shown < 1.0 { ctx.request_repaint(); }
         let panel = ui.max_rect();
-        ui.painter().rect(panel.shrink(0.5), 10, pal.row, Stroke::new(1.0, pal.line), StrokeKind::Middle);
+        let (fill, lit_fill) = list_colors(&pal);
+        ui.painter().rect(panel.shrink(0.5), 10, fill, Stroke::new(1.0, pal.line), StrokeKind::Middle);
         // The arrow keys move a highlight, which the pointer also sets.
         let lit_id = uid("menu-lit");
         let mut lit = ui.data(|d| d.get_temp::<usize>(lit_id));
@@ -2658,17 +2722,21 @@ pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem
             })
         };
         let mut out = None;
+        let mut moved = false;
         ui.input(|i| {
-            if i.key_pressed(egui::Key::ArrowDown) { lit = step(lit, true); }
-            if i.key_pressed(egui::Key::ArrowUp) { lit = step(lit, false); }
+            if i.key_pressed(egui::Key::ArrowDown) { (lit, moved) = (step(lit, true), true); }
+            if i.key_pressed(egui::Key::ArrowUp) { (lit, moved) = (step(lit, false), true); }
             if i.key_pressed(egui::Key::Enter) { out = lit.map(MenuOutcome::Pick); }
             if i.key_pressed(egui::Key::Escape) { out = Some(MenuOutcome::Close); }
         });
-        let mut y = panel.top() + 5.0;
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink2(Vec2::new(0.0, 5.0))));
+        egui::ScrollArea::vertical().show(&mut inside, |ui| {
+        let (all, _) = ui.allocate_exact_size(Vec2::new(panel.width(), rows_h), Sense::hover());
+        let mut y = all.top();
         for (n, item) in items.iter().enumerate() {
             if item.label.is_empty() {
                 let my = (y + DIVIDER / 2.0).round() - 0.5;
-                ui.painter().line_segment([Pos2::new(panel.left() + 11.0, my), Pos2::new(panel.right() - 11.0, my)], Stroke::new(1.0, pal.line));
+                ui.painter().line_segment([Pos2::new(panel.left() + 11.0, my), Pos2::new(panel.right() - 11.0, my)], Stroke::new(1.0, pal.dim.gamma_multiply(0.25)));
                 y += DIVIDER;
                 continue;
             }
@@ -2676,8 +2744,9 @@ pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem
             y += ROW;
             let resp = ui.interact(r, uid(("menu-item", n)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if resp.hovered() { lit = Some(n); }
+            if moved && lit == Some(n) { resp.scroll_to_me(None); }
             let p = ui.painter();
-            if lit == Some(n) { p.rect_filled(r, 7, pal.hover); }
+            if lit == Some(n) { p.rect_filled(r, 7, lit_fill); }
             let mut x = r.left() + 10.0;
             if let Some((icon, tint)) = item.icon {
                 let tile = Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0));
@@ -2697,6 +2766,7 @@ pub fn menu(ctx: &egui::Context, at: Pos2, work: Option<Rect>, items: &[MenuItem
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, item.checked, item.label));
             if resp.clicked() { out = Some(MenuOutcome::Pick(n)); }
         }
+        });
         ui.data_mut(|d| match lit { Some(l) => { d.insert_temp(lit_id, l); } None => { d.remove::<usize>(lit_id); } });
         if focused && out.is_none() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
         (out, focused)

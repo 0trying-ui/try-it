@@ -4,50 +4,50 @@
   const post = m => bridge.postMessage(m);
   try { delete window.chrome.webview; } catch (_) {}
   addEventListener('aero', e => post('page:' + String(e.detail).slice(0, 200)));
-  if (window.top !== window) return;
 
-  // Only track streams actually returned to this document. No device names or media leave it.
-  const devices = navigator.mediaDevices;
-  if (devices) {
-    const live = new Map();
-    let previous = 0;
-    const report = () => {
-      let flags = 0;
-      for (const [track, flag] of live) {
-        if (track.readyState === 'ended') live.delete(track);
-        else flags |= flag;
-      }
-      if (previous !== flags) post('media:' + (previous = flags));
-    };
-    const watch = (track, flag) => {
-      if (live.has(track)) return;
-      live.set(track, flag);
-      track.addEventListener('ended', report, {once: true});
-      // stop() doesn't fire ended. Wrap this track only, including any clones.
-      const stop = track.stop, clone = track.clone;
-      track.stop = function () { stop.call(this); report(); };
-      track.clone = function () {
-        const copy = clone.call(this);
-        watch(copy, flag);
-        return copy;
-      };
-    };
-    for (const name of ['getUserMedia', 'getDisplayMedia']) {
-      const request = devices[name];
-      if (typeof request !== 'function') continue;
-      devices[name] = async function (...args) {
-        const stream = await request.apply(this, args);
-        for (const track of stream.getTracks())
-          watch(track, name === 'getDisplayMedia' ? 4 : track.kind === 'audio' ? 1 : 2);
-        report();
-        return stream;
-      };
+  // Runs in frames too (a video call is often one). No device names or media leave the page.
+  // Wrapped where every caller finds them, so there's no other copy to call without Aero hearing.
+  const live = new Map();
+  let previous = 0;
+  const report = () => {
+    let flags = 0;
+    for (const [track, flag] of live) {
+      if (track.readyState === 'ended') live.delete(track);
+      else flags |= flag;
     }
-    addEventListener('aero-stop-media', () => {
-      for (const track of [...live.keys()]) track.stop();
-      report();
+    if (previous !== flags) post('media:' + (previous = flags));
+  };
+  const watch = (track, flag) => {
+    if (!flag || live.has(track)) return;
+    live.set(track, flag);
+    track.addEventListener('ended', report, {once: true});
+  };
+  const got = (stream, screen) => {
+    for (const track of stream.getTracks()) watch(track, screen ? 4 : track.kind === 'audio' ? 1 : 2);
+    report();
+    return stream;
+  };
+  const wrap = (type, name, make) => {
+    const of = window[type] && window[type].prototype, old = of && of[name];
+    if (typeof old === 'function') of[name] = make(old);
+  };
+  wrap('MediaDevices', 'getUserMedia', old => async function (...args) { return got(await old.apply(this, args)); });
+  wrap('MediaDevices', 'getDisplayMedia', old => async function (...args) { return got(await old.apply(this, args), true); });
+  for (const name of ['getUserMedia', 'webkitGetUserMedia']) {
+    wrap('Navigator', name, old => function (want, ok, no) {
+      return old.call(this, want, typeof ok === 'function' ? stream => ok(got(stream)) : ok, no);
     });
   }
+  wrap('MediaStreamTrack', 'stop', old => function () { old.call(this); report(); }); // stop() doesn't fire ended
+  wrap('MediaStreamTrack', 'clone', old => function () {
+    const copy = old.call(this);
+    watch(copy, live.get(this));
+    return copy;
+  });
+  wrap('MediaStream', 'clone', () => function () { return new MediaStream(this.getTracks().map(t => t.clone())); });
+  addEventListener('aero-stop-media', () => { for (const track of [...live.keys()]) track.stop(); });
+
+  if (window.top !== window) return;
 
   const rgb = c => {
     const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(c || '');
@@ -73,7 +73,7 @@
       /dark/.test(scheme());
     return dark ? '18,18,18' : '255,255,255';
   };
-  // With Windows set to dark, the engine gives a page that names no colour scheme a dark scrollbar,
+  // With dark preferred, the engine gives a page that names no colour scheme a dark scrollbar,
   // even a white page. So a light one is told it's light, which is how it's drawn anyway.
   let toldLight = false;
   const fixScrollbar = () => {
@@ -189,26 +189,47 @@
   }
 
   // Hide anything (Ctrl+Shift+H): Aero asks, you point at a box and click it away; it stays away
-  // on this site. Esc stops. Undo shows it again.
-  const sheet = document.createElement('style');
-  const hideRule = sel => sel + '{display:none!important}';
+  // on this site, or on this page when nothing but its place tells it apart. Esc stops. Undo shows it again.
+  let sheet = null, rules = '';
+  const setRules = css => {
+    rules = css;
+    sheet ||= new CSSStyleSheet(); // unlike a <style>, no site's rules (CSP) can forbid it
+    sheet.replaceSync(css);
+    if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  };
+  const hideRule = sel => sel + '{display:none!important}\n';
+  // The box's own name: its id, or its tag with all its classes, if nothing else here has that.
+  // Not an id with a number at the end: often counted out anew on each page.
+  const nameOf = el => {
+    const only = sel => document.querySelectorAll(sel).length === 1;
+    if (/^[A-Za-z][\w-]*$/.test(el.id) && !/\d$/.test(el.id) && only('#' + el.id)) return '#' + el.id;
+    const classes = [...el.classList].filter(c => /^[A-Za-z_][\w-]*$/.test(c));
+    const sel = [el.localName, ...classes].join('.');
+    return classes.length && only(sel) ? sel : '';
+  };
+  // Its name, or its place: the way there from the nearest box with a name. A place always has a
+  // ">", which Aero goes by (`set_hidden`): the same place on another page holds something else.
   const selectorOf = el => {
+    if (el === document.body || el === document.documentElement) return '';
     const parts = [];
-    for (; el && el.nodeType === 1 && el !== document.documentElement && el !== document.body; el = el.parentElement) {
-      if (/^[A-Za-z][\w-]*$/.test(el.id) && document.querySelectorAll('#' + el.id).length === 1) { parts.unshift('#' + el.id); break; }
+    for (; el && el !== document.body; el = el.parentElement) {
+      const name = nameOf(el);
+      if (name) return [name, ...parts].join('>');
       const same = el.parentElement ? [...el.parentElement.children].filter(c => c.localName === el.localName) : [];
       parts.unshift(same.length > 1 ? el.localName + ':nth-of-type(' + (same.indexOf(el) + 1) + ')' : el.localName);
     }
-    return parts.length ? parts.join('>') : '';
+    return ['body', ...parts].join('>');
   };
   const chip = (text, undo) => {
     const c = document.createElement('div');
-    c.setAttribute('style', 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:20px;transform:translateX(-50%);background:#141518;color:#ececee;font:500 13px Inter,Segoe UI,sans-serif;padding:9px 14px;border-radius:10px;box-shadow:0 8px 24px #0006;display:flex;gap:12px;align-items:center');
+    // Aero's light or dark, which it tells pages to prefer (`set_appearance`).
+    const [fill, ink, quiet] = matchMedia('(prefers-color-scheme: dark)').matches ? ['#1f2025', '#f4f4f5', '#9a9aa3'] : ['#ffffff', '#1a1a1c', '#66666c'];
+    c.setAttribute('style', 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:20px;transform:translateX(-50%);background:' + fill + ';color:' + ink + ';font:500 13px Inter,Segoe UI,sans-serif;padding:9px 14px;border-radius:10px;box-shadow:0 8px 24px #0006;display:flex;gap:12px;align-items:center');
     c.textContent = text;
     if (undo) {
       const u = document.createElement('span');
       u.textContent = 'Undo';
-      u.setAttribute('style', 'all:initial;color:#9a9ca3;font:500 13px Inter,Segoe UI,sans-serif;cursor:pointer');
+      u.setAttribute('style', 'all:initial;color:' + quiet + ';font:500 13px Inter,Segoe UI,sans-serif;cursor:pointer');
       u.addEventListener('click', () => { undo(); c.remove(); }, { once: true });
       c.append(u);
     }
@@ -220,7 +241,7 @@
     if (picking) return;
     const box = document.createElement('div');
     box.setAttribute('style', 'all:initial;position:fixed;z-index:2147483646;pointer-events:none;outline:2px solid #141518;box-shadow:0 0 0 4px #ffffffcc;border-radius:3px;display:none');
-    const hint = chip('Click a box to hide it on this site · Esc to stop');
+    const hint = chip('Click a box to hide it · Esc to stop');
     document.documentElement.append(box);
     let target = null;
     const move = e => {
@@ -238,11 +259,11 @@
       const sel = target && selectorOf(target);
       stop();
       if (!sel) return;
-      if (!sheet.isConnected) document.documentElement.append(sheet);
-      sheet.textContent += hideRule(sel) + '\n';
+      setRules(rules + hideRule(sel));
       post('hide:' + sel);
-      const done = chip('Hidden on this site', () => {
-        sheet.textContent = sheet.textContent.replace(hideRule(sel) + '\n', '');
+      // Aero keeps none longer than 2000 (`safe_selector`).
+      const done = chip(sel.length > 2000 ? 'Hidden until you reload' : sel.includes('>') ? 'Hidden on this page' : 'Hidden on this site', () => {
+        setRules(rules.replace(hideRule(sel), ''));
         post('unhide:' + sel);
       });
       setTimeout(() => done.remove(), 6000);
@@ -311,6 +332,7 @@
   bridge.addEventListener('message', e => {
     if (!e.data || e.data.origin !== location.origin) return;
     if (e.data.pick) pick();
+    if (typeof e.data.hidden === 'string') setRules(e.data.hidden);
     if (e.data.read) read(e.data.read);
   });
 

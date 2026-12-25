@@ -74,6 +74,10 @@ struct Aero {
     side_changed: bool,
     /// The extension being downloaded, its name, and where the result arrives.
     adding: Option<(String, String, mpsc::Receiver<Result<extensions::Ready, &'static str>>)>,
+    /// Questions and notices; the first one shows.
+    asks: std::collections::VecDeque<Ask>,
+    /// You said yes to closing while files download.
+    quit_ok: bool,
     /// Your own picture behind the block, and the least darkening it needs.
     banner: Option<(egui::TextureHandle, f32)>,
     /// What each tab's page last reported.
@@ -163,9 +167,35 @@ struct Suggest {
     lost: Option<Instant>,
 }
 
-/// Which of Aero's own right-click menus is open.
-#[derive(Clone, Copy, PartialEq)]
-enum MenuKind { Address, Panel }
+/// Which of Aero's own menus is open.
+#[derive(Clone)]
+enum MenuKind {
+    Address,
+    Panel,
+    Tab(TabId),
+    /// One bookmark (its place), and all of them.
+    Bookmark(usize),
+    Bookmarks,
+    Downloads,
+    /// Whose microphone, camera or screen to stop, when several are on.
+    Sharing(Vec<(TabId, String)>),
+    /// A right-click in this page.
+    Page(TabId, Vec<web::PageItem>),
+}
+
+/// What happens with the answer to an [`Ask`]; true for yes.
+type Then = Box<dyn FnOnce(&mut Aero, &egui::Context, bool)>;
+
+/// A question, or (without `then`) a notice, in Aero's own window until it's answered.
+struct Ask {
+    title: String,
+    text: String,
+    yes: String,
+    then: Option<Then>,
+    /// When it first showed, and whether it has had the keyboard.
+    since: Option<Instant>,
+    used: bool,
+}
 
 /// An open right-click menu: which, where on the screen, since when, whether it has had the keyboard.
 struct Menu { kind: MenuKind, at: Pos2, since: Instant, used: bool }
@@ -195,7 +225,7 @@ struct Win {
     /// The split half whose address pill was clicked: it becomes the active tab.
     split_pick: Option<TabId>,
     offer: Option<Offer>,
-    /// "Import from Firefox…" was picked; done next frame, once the list is gone.
+    /// The file with passwords is to be picked; done next frame, once the question is gone.
     import: bool,
     /// When the settings were opened, while they are.
     settings_open: Option<Instant>,
@@ -392,6 +422,8 @@ impl Grow {
 impl Aero {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        theme::style_tips(&cc.egui_ctx);
+        *platform::NOTICES.lock().unwrap() = Some((cc.egui_ctx.clone(), Vec::new()));
         // Ctrl + and Ctrl − zoom the page, not Aero.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let saved_settings = std::fs::read_to_string(settings_file());
@@ -444,6 +476,7 @@ impl Aero {
         }
         let mut web = Web::new(&cc.egui_ctx, settings.low_memory);
         web.set_blocking(settings.block_ads);
+        web.set_appearance(settings.appearance);
         let mut extensions = std::fs::read_to_string(extensions_file()).map(|t| ext::from_text(&t));
         if let (Ok(list), false) = (&mut extensions, demo) {
             let mut updated = false;
@@ -493,6 +526,8 @@ impl Aero {
             side_seen: Instant::now(),
             side_changed: true,
             adding: None,
+            asks: Default::default(),
+            quit_ok: false,
             banner: std::fs::read(banner_file()).ok().and_then(|b| banner_texture(&cc.egui_ctx, &b)),
             pages,
             remember: !demo,
@@ -524,7 +559,7 @@ impl Aero {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
             Action::Close if self.others.is_empty() => {
-                if self.may_quit() {
+                if self.may_quit(|a, ctx| a.apply(ctx, Action::Close)) {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -599,30 +634,8 @@ impl Aero {
                 self.win.settings_used = false;
             }
             Action::Downloads => {
-                let labels: Vec<_> = self.downloads.iter().rev().map(|d| {
-                    let name = d.file.file_name().unwrap_or_default().to_string_lossy().replace('&', "&&");
-                    match d.done {
-                        Some(true) => format!("{name}  ·  Show in folder"),
-                        Some(false) => format!("{name}  ·  Retry"),
-                        None => format!("{name}  ·  {} KB  ·  Cancel", d.got / 1024),
-                    }
-                }).collect();
-                if labels.is_empty() { return platform::message("Downloads", "No downloads this session."); }
-                let mut menu: Vec<_> = labels.iter().map(String::as_str).collect();
-                menu.push("Clear finished downloads");
-                let index = platform::menu(self.win.hwnd, &menu);
-                if index == menu.len() { self.downloads.retain(|d| d.done.is_none()); }
-                else if let Some(d) = self.downloads.iter().rev().nth(index.wrapping_sub(1)).cloned() {
-                    match d.done {
-                        Some(true) => platform::show_in_folder(&d.file),
-                        Some(false) if d.url.starts_with("https://") || d.url.starts_with("http://") => {
-                            let id = self.win.tabs.open_new_tab();
-                            self.open(id, &d.url);
-                        }
-                        Some(false) => platform::message("Download", "Return to the original page to retry this download."),
-                        None => self.web.cancel_download(d.id),
-                    }
-                }
+                if self.downloads.is_empty() { return platform::info("Downloads", "No downloads this session."); }
+                self.open_menu(ctx, MenuKind::Downloads);
             }
             Action::Print => if let Some(id) = active { self.web.script(id, "window.print()"); },
             Action::Bookmark => {
@@ -632,26 +645,11 @@ impl Aero {
             }
             Action::Bookmarks => {
                 if self.bookmarks.list.is_empty() {
-                    return platform::message("Bookmarks", "Press Ctrl+D, or the star in the address, to keep a page here.");
+                    return platform::info("Bookmarks", "Press Ctrl+D, or the star in the address, to keep a page here.");
                 }
-                let names: Vec<String> = self.bookmarks.list.iter().map(|b| b.name.chars().take(80).collect::<String>().replace('&', "&&")).collect();
-                let pick = platform::menu(self.win.hwnd, &names.iter().map(String::as_str).collect::<Vec<_>>());
-                if let Some(b) = self.bookmarks.list.get(pick.wrapping_sub(1)) {
-                    self.apply(ctx, Action::OpenUrl(b.url.clone(), false));
-                }
+                self.open_menu(ctx, MenuKind::Bookmarks);
             }
-            Action::BookmarkMenu(i) => {
-                let Some(b) = self.bookmarks.list.get(i).cloned() else { return };
-                let last = self.bookmarks.list.len() - 1;
-                match platform::menu(self.win.hwnd, &["Open in new tab", "Move left", "Move right", "Remove"]) {
-                    1 => return self.apply(ctx, Action::OpenUrl(b.url, true)),
-                    2 if i > 0 => self.bookmarks.list.swap(i, i - 1),
-                    3 if i < last => self.bookmarks.list.swap(i, i + 1),
-                    4 => { self.bookmarks.list.remove(i); }
-                    _ => return,
-                }
-                self.save_bookmarks();
-            }
+            Action::BookmarkMenu(i) => self.open_menu(ctx, MenuKind::Bookmark(i)),
             // Ctrl+H: the list under the search bar (or the address), with the latest pages.
             Action::History => {
                 if self.win.suggest.open {
@@ -755,38 +753,10 @@ impl Aero {
                     ctx.request_repaint();
                 }
             }
-            Action::TabMenu(id) => {
-                let Some(tab) = self.win.tabs.tabs().iter().find(|t| t.id == id).cloned() else { return };
-                let muted = self.web.muted(id);
-                match platform::menu(self.win.hwnd, &[
-                    if tab.pinned { "Unpin tab" } else { "Pin tab" },
-                    if muted { "Unmute tab" } else { "Mute tab" },
-                    "Duplicate tab", "Move to new window", "Reopen closed tab", "Close tab",
-                ]) {
-                    1 => self.win.tabs.toggle_pin(id),
-                    2 => self.web.mute(id, !muted),
-                    3 => {
-                        self.stop_finding();
-                        self.win.tabs.activate(id);
-                        self.win.tabs.open(&tab.title, &tab.url);
-                        self.win.input.clear();
-                    }
-                    4 if self.win.tabs.len() > 1 => {
-                        self.tear(ctx, id);
-                        if let Some(Move::Open(w)) = self.moves.last_mut() { w.torn_from = None; }
-                    }
-                    5 => self.apply(ctx, Action::ReopenTab),
-                    6 => self.close_tab(ctx, id),
-                    _ => {}
-                }
-                ctx.request_repaint();
-            }
+            Action::TabMenu(id) => self.open_menu(ctx, MenuKind::Tab(id)),
             Action::AddressMenu | Action::PanelMenu => {
                 if active.is_none() || (action == Action::PanelMenu && self.win.private) { return; }
-                let (pointer, inner) = ctx.input(|i| (i.pointer.latest_pos(), i.viewport().inner_rect));
-                let (Some(pointer), Some(inner)) = (pointer, inner) else { return };
-                let kind = if action == Action::PanelMenu { MenuKind::Panel } else { MenuKind::Address };
-                self.win.menu = Some(Menu { kind, at: inner.min + pointer.to_vec2(), since: Instant::now(), used: false });
+                self.open_menu(ctx, if action == Action::PanelMenu { MenuKind::Panel } else { MenuKind::Address });
             }
             Action::Back => active.into_iter().for_each(|t| self.web.back(t)),
             Action::Forward => active.into_iter().for_each(|t| self.web.forward(t)),
@@ -1052,9 +1022,48 @@ impl Aero {
     }
 
     /// Closing Aero stops running downloads, so ask first.
-    fn may_quit(&self) -> bool {
-        let busy = self.downloads.iter().any(|d| d.done.is_none());
-        !busy || platform::ask("Still downloading", "A file is still downloading. Close Aero and stop it?")
+    /// False while the question is open; a yes does `again`.
+    fn may_quit(&mut self, again: impl FnOnce(&mut Aero, &egui::Context) + 'static) -> bool {
+        if self.quit_ok || self.downloads.iter().all(|d| d.done.is_some()) {
+            return true;
+        }
+        self.ask("Still downloading", "A file is still downloading. Close Aero and stop it?", "Close Aero", move |a, ctx, yes| if yes {
+            a.quit_ok = true;
+            again(a, ctx);
+            a.quit_ok = false;
+        });
+        false
+    }
+
+    /// Asks in Aero's own window; `then` gets the answer.
+    fn ask(&mut self, title: &str, text: &str, yes: &str, then: impl FnOnce(&mut Aero, &egui::Context, bool) + 'static) {
+        self.asks.push_back(Ask { title: title.into(), text: text.into(), yes: yes.into(), then: Some(Box::new(then)), since: None, used: false });
+    }
+
+    /// The first question or notice, in the window used last. Pressing anywhere else is a no.
+    fn show_ask(&mut self, ctx: &egui::Context) {
+        if self.front != self.win.number || self.win.grow.is_some() {
+            return;
+        }
+        let Some((toolbar, work_area)) = self.toolbar(ctx) else { return };
+        let Some(a) = self.asks.front_mut() else { return };
+        let since = *a.since.get_or_insert_with(Instant::now);
+        let armed = since.elapsed() > Duration::from_millis(300);
+        if since.elapsed() < Duration::from_millis(600) {
+            ctx.request_repaint(); // its window isn't ready for the first frames
+        }
+        let (answer, focused) = chrome::dialog(ctx, toolbar, work_area, &a.title, &a.text, &a.yes, a.then.is_some(), armed);
+        let left = a.used && !focused;
+        a.used |= focused;
+        let Some(answer) = answer.or(left.then_some(false)) else { return };
+        let a = self.asks.pop_front().unwrap();
+        if !left {
+            platform::to_front(self.win.hwnd);
+        }
+        if let Some(then) = a.then {
+            then(self, ctx, answer);
+        }
+        ctx.request_repaint();
     }
 
     /// The list of saved names under a login box, while it's open.
@@ -1083,8 +1092,7 @@ impl Aero {
         let Some(o) = self.win.offer.take() else { return };
         platform::to_front(self.win.hwnd);
         if import {
-            self.win.import = true;
-            return ctx.request_repaint();
+            return self.ask_import();
         }
         self.web.focus(o.tab);
         let saved = load_logins().unwrap_or_default();
@@ -1101,14 +1109,15 @@ impl Aero {
     }
 
     fn save_settings(&self) {
+        self.web.set_appearance(self.settings.appearance);
         if let Err(e) = blocker::write_atomic(&settings_file(), self.settings.to_text().as_bytes()) {
             eprintln!("aero: couldn't save settings: {e}");
         }
     }
 
-    /// The settings (or the extensions), under the right end of the block or the page row while they're open.
-    fn show_settings(&mut self, ctx: &egui::Context) {
-        let (Some(since), Some(window)) = (self.win.settings_open, ctx.input(|i| i.viewport().outer_rect)) else { return };
+    /// The block or the page row on the screen, which panels hang from, and the usable screen.
+    fn toolbar(&self, ctx: &egui::Context) -> Option<(Rect, Option<Rect>)> {
+        let window = ctx.input(|i| i.viewport().outer_rect)?;
         let toolbar = if self.win.inset_tab.is_some() {
             Rect::from_center_size(window.center(), Vec2::new(theme::BLOCK_W, theme::BAR_H + theme::STRIP_H))
         } else if self.win.layout_page {
@@ -1121,6 +1130,12 @@ impl Aero {
         };
         let work_area = platform::work_area(self.win.hwnd, ctx.pixels_per_point())
             .or_else(|| ctx.input(|i| i.viewport().monitor_size.map(|size| Rect::from_min_size(Pos2::ZERO, size))));
+        Some((toolbar, work_area))
+    }
+
+    /// The settings (or the extensions), under the right end of the block or the page row while they're open.
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        let (Some(since), Some((toolbar, work_area))) = (self.win.settings_open, self.toolbar(ctx)) else { return };
         if since.elapsed() < Duration::from_millis(600) {
             ctx.request_repaint(); // its window isn't ready for the first frames
         }
@@ -1148,7 +1163,7 @@ impl Aero {
             }
             // It stays until a choice is made: clicking elsewhere doesn't close it.
             if matches!(click, Some(chrome::Welcome::Import)) {
-                import_logins(self.win.hwnd);
+                self.ask_import();
                 return;
             }
             if matches!(click, Some(chrome::Welcome::Start | chrome::Welcome::Login)) {
@@ -1213,16 +1228,26 @@ impl Aero {
                 platform::to_front(self.win.hwnd);
             }
             Some(Setting::ClearHistory) => {
-                if platform::ask("Clear history", "Forget the pages you've opened, and the sites suggested as you type?") {
-                    self.history.clear();
-                    self.history_changed = true;
-                    self.sites = Sites::default();
-                    let _ = blocker::write_atomic(&sites_file(), b"");
-                }
+                self.ask("Clear history", "Forget the pages you've opened, the sites suggested as you type, their icons and their zoom?\n\nBookmarks, saved passwords, sign-ins and the boxes you hid stay.", "Clear", |a, _, yes| if yes {
+                    a.clear_history();
+                });
             }
             None if closes => self.close_settings(),
             None => {}
         }
+    }
+
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_changed = true;
+        self.sites = Sites::default();
+        let _ = blocker::write_atomic(&sites_file(), b"");
+        self.zooms = Zooms::default();
+        let _ = blocker::write_atomic(&web::data_dir().join("zoom.txt"), b"");
+        let keep: Vec<_> = self.bookmarks.list.iter().filter_map(|b| icon_file(&b.url)).collect();
+        forget_icons(&web::data_dir().join("Icons"), &keep);
+        self.site_icons.clear();
+        self.web.forget_history();
     }
 
     /// Whether you pressed anywhere outside the open panel, so it should close. Pressing elsewhere
@@ -1271,8 +1296,8 @@ impl Aero {
         let p = &mut self.win.passwords;
         match click {
             PasswordClick::Import => {
-                self.win.import = true;
                 self.close_settings();
+                self.ask_import();
             }
             PasswordClick::CopyName(i) => {
                 ctx.copy_text(p.all[i].user.clone());
@@ -1335,21 +1360,57 @@ impl Aero {
         icons[claude as usize].id()
     }
 
+    /// Opens a menu at the pointer, or by the right end of the row when it was asked for with a key.
+    fn open_menu(&mut self, ctx: &egui::Context, kind: MenuKind) {
+        self.open_menu_at(ctx, kind, None);
+    }
+
+    fn open_menu_at(&mut self, ctx: &egui::Context, kind: MenuKind, at: Option<Pos2>) {
+        if !matches!(kind, MenuKind::Page(..)) {
+            self.close_menu(ctx);
+        }
+        let (pointer, inner) = ctx.input(|i| (i.pointer.latest_pos(), i.viewport().inner_rect));
+        let Some(at) = at.or(inner.map(|w| pointer.map_or(w.right_top() + Vec2::new(-260.0, theme::ROW_H + 4.0), |p| w.min + p.to_vec2()))) else {
+            return self.web.page_menu(None);
+        };
+        ctx.data_mut(|d| d.remove::<usize>(chrome::uid("menu-lit")));
+        self.win.menu = Some(Menu { kind, at, since: Instant::now(), used: false });
+        ctx.request_repaint();
+    }
+
+    fn close_menu(&mut self, ctx: &egui::Context) {
+        ctx.request_repaint(); // its window goes at the next frame
+        if let Some(Menu { kind: MenuKind::Page(..), .. }) = self.win.menu.take() {
+            self.web.page_menu(None);
+        }
+    }
+
     fn show_menu(&mut self, ctx: &egui::Context) {
         let Some(m) = &self.win.menu else { return };
-        let (kind, at, since) = (m.kind, m.at, m.since);
-        let Some(id) = self.win.tabs.active().map(|t| t.id) else { self.win.menu = None; return };
+        let (kind, at, since) = (m.kind.clone(), m.at, m.since);
+        let id = match kind {
+            MenuKind::Tab(id) => self.win.tabs.has(id).then_some(id),
+            _ => self.win.tabs.active().map(|t| t.id),
+        };
+        let Some(id) = id else { return self.close_menu(ctx) };
         let pal = theme::Palette::for_theme(ctx.theme());
-        let item = |label, key| chrome::MenuItem { label, key, icon: None, checked: false };
-        let bookmarked = self.win.tabs.active().is_some_and(|t| self.bookmarks.has(&t.url));
         let muted = self.web.muted(id);
-        let items = match kind {
+        let site = self.win.tabs.active().and_then(|t| logins::safe_origin(&t.url));
+        // Name, key (or a short note), icon, ticked; no name: a divider.
+        type Row = (String, String, Option<(egui::TextureId, egui::Color32)>, bool);
+        let item = |label: &str, key: &str| -> Row { (label.to_owned(), key.to_owned(), None, false) };
+        let short = |s: &str| if s.chars().count() > 48 { s.chars().take(47).collect::<String>() + "…" } else { s.to_owned() };
+        let rows: Vec<Row> = match &kind {
             MenuKind::Address => {
+                let bookmarked = self.win.tabs.active().is_some_and(|t| self.bookmarks.has(&t.url));
                 let mut v = vec![item("Copy address", ""), item("Paste and go", ""), item("", "")];
                 v.push(item(if bookmarked { "Remove bookmark" } else { "Bookmark this page" }, "Ctrl+D"));
                 v.extend([item(if muted { "Unmute tab" } else { "Mute tab" }, ""), item("Print…", "Ctrl+P"), item("Hide a box…", "Ctrl+Shift+H")]);
                 if self.web.hidden_count(&self.win.tabs.active().unwrap().url) > 0 {
                     v.push(item("Show hidden boxes", ""));
+                }
+                if site.is_some() {
+                    v.extend([item("", ""), item("Reset site permissions", ""), item("Clear site data…", "")]);
                 }
                 v.extend([item("", ""), item("New private window", "Ctrl+Shift+N")]);
                 v
@@ -1357,12 +1418,43 @@ impl Aero {
             MenuKind::Panel => {
                 let (gpt, claude) = (self.panel_icon(ctx, false), self.panel_icon(ctx, true));
                 vec![
-                    chrome::MenuItem { label: "ChatGPT", key: "", icon: Some((gpt, pal.text)), checked: !self.settings.claude },
-                    chrome::MenuItem { label: "Claude", key: "", icon: Some((claude, egui::Color32::WHITE)), checked: self.settings.claude },
+                    ("ChatGPT".into(), String::new(), Some((gpt, pal.text)), !self.settings.claude),
+                    ("Claude".into(), String::new(), Some((claude, egui::Color32::WHITE)), self.settings.claude),
                 ]
             }
+            MenuKind::Tab(_) => {
+                let pinned = self.win.tabs.tabs().iter().any(|t| t.id == id && t.pinned);
+                let mut v = vec![item(if pinned { "Unpin tab" } else { "Pin tab" }, ""), item(if muted { "Unmute tab" } else { "Mute tab" }, ""), item("Duplicate tab", "")];
+                if self.win.tabs.len() > 1 {
+                    v.push(item("Move to new window", ""));
+                }
+                v.extend([item("", ""), item("Reopen closed tab", "Ctrl+Shift+T"), item("Close tab", if self.win.tabs.is_active(id) { "Ctrl+W" } else { "" })]);
+                v
+            }
+            MenuKind::Bookmark(i) => {
+                let mut v = vec![item("Open in new tab", "")];
+                if *i > 0 { v.push(item("Move left", "")); }
+                if i + 1 < self.bookmarks.list.len() { v.push(item("Move right", "")); }
+                v.extend([item("", ""), item("Remove", "")]);
+                v
+            }
+            MenuKind::Bookmarks => self.bookmarks.list.iter().map(|b| item(&short(&b.name), "")).collect(),
+            MenuKind::Downloads => {
+                let mut v: Vec<Row> = self.downloads.iter().rev().map(|d| {
+                    let does = match d.done {
+                        Some(true) => "Show in folder".to_owned(),
+                        Some(false) => "Failed · Retry".to_owned(),
+                        None => format!("{} KB · Cancel", d.got / 1024),
+                    };
+                    item(&short(&d.file.file_name().unwrap_or_default().to_string_lossy()), &does)
+                }).collect();
+                v.extend([item("", ""), item("Clear finished downloads", "")]);
+                v
+            }
+            MenuKind::Sharing(who) => who.iter().map(|w| item(&short(&w.1), "Stop")).collect(),
+            MenuKind::Page(_, items) => items.iter().map(|i| (short(&i.label), i.key.clone(), None, i.checked)).collect(),
         };
-        let labels: Vec<&'static str> = items.iter().map(|i| i.label).collect();
+        let items: Vec<chrome::MenuItem> = rows.iter().map(|(label, key, icon, checked)| chrome::MenuItem { label, key, icon: *icon, checked: *checked }).collect();
         let work = platform::work_area(self.win.hwnd, ctx.pixels_per_point());
         let quick = if self.motion && self.settings.animations { 0.12 } else { 0.0 };
         let shown = if quick > 0.0 { (since.elapsed().as_secs_f32() / quick).min(1.0) } else { 1.0 };
@@ -1374,43 +1466,131 @@ impl Aero {
         if since.elapsed() < Duration::from_millis(600) { ctx.request_repaint(); } // its window isn't ready yet
         match outcome {
             Some(chrome::MenuOutcome::Pick(n)) => {
-                self.win.menu = None;
                 platform::to_front(self.win.hwnd);
-                match labels[n] {
-                    "Copy address" => ctx.copy_text(self.win.tabs.active().unwrap().url.clone()),
-                    "Paste and go" => if let Some(text) = platform::clipboard_text(self.win.hwnd) { self.apply(ctx, Action::Go(text)); },
-                    "Bookmark this page" | "Remove bookmark" => self.apply(ctx, Action::Bookmark),
-                    "Mute tab" | "Unmute tab" => self.web.mute(id, !muted),
-                    "Print…" => self.apply(ctx, Action::Print),
-                    "Hide a box…" => self.apply(ctx, Action::HideBox),
-                    "Show hidden boxes" => {
-                        let url = self.win.tabs.active().unwrap().url.clone();
-                        self.web.show_hidden(id, &url);
-                    }
-                    "New private window" => self.apply(ctx, Action::NewPrivateWindow),
-                    "ChatGPT" | "Claude" => {
-                        let claude = labels[n] == "Claude";
-                        if claude != self.settings.claude {
-                            self.settings.claude = claude;
-                            self.save_settings();
-                            // Panels open for the other one close; the one you look at reopens as the new one.
-                            let was_open = self.sides.contains_key(&id);
-                            for (_, (side, _)) in self.sides.drain() { self.web.close(side); }
-                            self.side_color.clear();
-                            self.win.panel_exit = None;
-                            if was_open { self.apply(ctx, Action::Side); }
+                match kind {
+                    MenuKind::Page(tab, items) => {
+                        self.win.menu = None;
+                        self.web.focus(tab); // copy and paste are for what has the keyboard
+                        match &items[n].does {
+                            web::PageDoes::Command(command) => self.web.page_menu(Some(*command)),
+                            web::PageDoes::Search(words) => {
+                                self.web.page_menu(None);
+                                let url = format!("{}{}", SEARCH[self.settings.search].1, address::encode(words));
+                                let id = self.win.tabs.open_new_tab();
+                                self.open(id, &url);
+                            }
                         }
                     }
-                    _ => {}
+                    kind => {
+                        self.win.menu = None;
+                        self.menu_pick(ctx, kind, id, n, &rows[n].0, muted, site);
+                    }
                 }
                 ctx.request_repaint();
             }
             Some(chrome::MenuOutcome::Close) => {
-                self.win.menu = None;
+                let page = if let MenuKind::Page(tab, _) = kind { Some(tab) } else { None };
+                self.close_menu(ctx);
                 platform::to_front(self.win.hwnd);
+                if let Some(tab) = page { self.web.focus(tab); }
             }
-            None if left => self.win.menu = None,
+            None if left => self.close_menu(ctx),
             None => {}
+        }
+    }
+
+    /// Line `n` (`label`) of a menu was picked; `id` is the tab it's about.
+    #[allow(clippy::too_many_arguments)]
+    fn menu_pick(&mut self, ctx: &egui::Context, kind: MenuKind, id: TabId, n: usize, label: &str, muted: bool, site: Option<String>) {
+        match kind {
+            MenuKind::Bookmarks => {
+                if let Some(url) = self.bookmarks.list.get(n).map(|b| b.url.clone()) {
+                    self.apply(ctx, Action::OpenUrl(url, false));
+                }
+                return;
+            }
+            MenuKind::Downloads => {
+                let Some(d) = self.downloads.iter().rev().nth(n).cloned() else {
+                    return self.downloads.retain(|d| d.done.is_none());
+                };
+                return match d.done {
+                    Some(true) => platform::show_in_folder(&d.file),
+                    Some(false) if d.url.starts_with("https://") || d.url.starts_with("http://") => {
+                        let id = self.win.tabs.open_new_tab();
+                        self.open(id, &d.url);
+                    }
+                    Some(false) => platform::message("Download", "Return to the original page to retry this download."),
+                    None => self.web.cancel_download(d.id),
+                };
+            }
+            MenuKind::Sharing(who) => return self.web.stop_sharing(who[n].0),
+            MenuKind::Bookmark(i) => {
+                let Some(b) = self.bookmarks.list.get(i).cloned() else { return };
+                match label {
+                    "Open in new tab" => return self.apply(ctx, Action::OpenUrl(b.url, true)),
+                    "Move left" => self.bookmarks.list.swap(i, i - 1),
+                    "Move right" => self.bookmarks.list.swap(i, i + 1),
+                    _ => { self.bookmarks.list.remove(i); }
+                }
+                return self.save_bookmarks();
+            }
+            _ => {}
+        }
+        match label {
+            "Copy address" => ctx.copy_text(self.win.tabs.active().unwrap().url.clone()),
+            "Paste and go" => if let Some(text) = platform::clipboard_text(self.win.hwnd) { self.apply(ctx, Action::Go(text)); },
+            "Bookmark this page" | "Remove bookmark" => self.apply(ctx, Action::Bookmark),
+            "Mute tab" | "Unmute tab" => self.web.mute(id, !muted),
+            "Print…" => self.apply(ctx, Action::Print),
+            "Hide a box…" => self.apply(ctx, Action::HideBox),
+            "Show hidden boxes" => {
+                let url = self.win.tabs.active().unwrap().url.clone();
+                self.web.show_hidden(id, &url);
+            }
+            "Reset site permissions" => {
+                let site = site.unwrap_or_default();
+                if self.web.reset_permissions(id, &site) {
+                    platform::info("Site permissions", &format!("{site} has to ask again before it can use your microphone, camera, location or notifications."));
+                } else {
+                    platform::message("Site permissions", "Aero couldn't reset this site's permissions.");
+                }
+            }
+            "Clear site data…" => {
+                let site = site.unwrap_or_default();
+                let text = format!("Clear the cookies and everything else {site} has stored? You may be signed out.");
+                self.ask("Clear site data", &text, "Clear", move |a, _, yes| if yes && !a.web.clear_site_data(id, &site) {
+                    platform::message("Clear site data", "Aero couldn't clear this site's data.");
+                });
+            }
+            "New private window" => self.apply(ctx, Action::NewPrivateWindow),
+            "Pin tab" | "Unpin tab" => self.win.tabs.toggle_pin(id),
+            "Duplicate tab" => {
+                let Some(tab) = self.win.tabs.tabs().iter().find(|t| t.id == id).cloned() else { return };
+                self.stop_finding();
+                self.win.tabs.activate(id);
+                self.win.tabs.open(&tab.title, &tab.url);
+                self.win.input.clear();
+            }
+            "Move to new window" => {
+                self.tear(ctx, id);
+                if let Some(Move::Open(w)) = self.moves.last_mut() { w.torn_from = None; }
+            }
+            "Reopen closed tab" => self.apply(ctx, Action::ReopenTab),
+            "Close tab" => self.close_tab(ctx, id),
+            "ChatGPT" | "Claude" => {
+                let claude = label == "Claude";
+                if claude != self.settings.claude {
+                    self.settings.claude = claude;
+                    self.save_settings();
+                    // Panels open for the other one close; the one you look at reopens as the new one.
+                    let was_open = self.sides.contains_key(&id);
+                    for (_, (side, _)) in self.sides.drain() { self.web.close(side); }
+                    self.side_color.clear();
+                    self.win.panel_exit = None;
+                    if was_open { self.apply(ctx, Action::Side); }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1505,6 +1685,47 @@ impl Aero {
         }
     }
 
+    /// Says how to get the file with passwords out of Firefox, then asks for it.
+    fn ask_import(&mut self) {
+        self.ask(
+            IMPORT_TITLE,
+            "First, in Firefox:\n\n1. Type about:logins in the address bar and press Enter.\n\
+             2. Click the three dots at the top right, then \"Export passwords\".\n3. Save the file.\n\n\
+             Then choose that file here.",
+            "Choose file…",
+            |a, ctx, yes| {
+                a.win.import = yes;
+                ctx.request_repaint();
+            },
+        );
+    }
+
+    /// Takes over the passwords in a file Firefox saved, then offers to delete it.
+    fn import_logins(&mut self) {
+        let Some(file) = platform::pick_file(self.win.hwnd, IMPORT_TITLE, "Exported passwords", "*.csv") else { return };
+        let new = std::fs::read_to_string(&file).ok().and_then(|t| logins::from_csv(&t));
+        let Some(new) = new.filter(|n| !n.is_empty()) else {
+            return platform::message(IMPORT_TITLE, "There are no passwords in that file that Aero can use. Nothing was changed.");
+        };
+        // Never overwrite saved passwords that couldn't be read.
+        let Ok(mut all) = load_logins() else {
+            return platform::message(IMPORT_TITLE, "Aero couldn't open the passwords it already has, so nothing was changed.");
+        };
+        let count = new.len();
+        logins::merge(&mut all, new);
+        if !save_logins(&all) {
+            return platform::message(IMPORT_TITLE, "Aero couldn't save the passwords. Nothing was changed.");
+        }
+        let text = format!(
+            "{count} passwords are now in Aero, locked to your Windows account.\n\n\
+             The exported file can be read by anyone who opens it. Delete it now?\n\n{}",
+            file.display()
+        );
+        self.ask(IMPORT_TITLE, &text, "Delete file", move |_, _, yes| if yes && std::fs::remove_file(&file).is_err() {
+            platform::message(IMPORT_TITLE, "The exported file couldn't be deleted. Please delete it yourself.");
+        });
+    }
+
     /// A downloaded extension is only given to the engine once you've said yes to what it may do.
     fn extension_arrived(&mut self) {
         let Some(result) = self.adding.as_ref().and_then(|a| a.2.try_recv().ok()) else { return };
@@ -1518,12 +1739,14 @@ impl Aero {
         } else {
             "It asks for access to some sites or browser features only."
         };
-        if platform::ask(&format!("Add {name}?"), &format!("{may}\n\nOnly add extensions from makers you trust.")) {
-            self.extensions.push(Extension { id, on: true, page: ready.page, name });
-            self.save_extensions();
-        } else {
-            let _ = std::fs::remove_dir_all(extensions::folder(&id));
-        }
+        self.ask(&format!("Add {name}?"), &format!("{may}\n\nOnly add extensions from makers you trust."), "Add", move |a, _, yes| {
+            if yes {
+                a.extensions.push(Extension { id, on: true, page: ready.page, name });
+                a.save_extensions();
+            } else {
+                let _ = std::fs::remove_dir_all(extensions::folder(&id));
+            }
+        });
     }
 
     fn save_extensions(&mut self) {
@@ -1572,7 +1795,7 @@ impl Aero {
 
     fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
         let quits = self.win.tabs.len() == 1 && self.others.is_empty();
-        if quits && !self.may_quit() {
+        if quits && !self.may_quit(move |a, ctx| a.close_tab(ctx, id)) {
             return;
         }
         self.web.close(id);
@@ -1814,11 +2037,10 @@ impl Aero {
                 }
                 self.close_tab(ctx, tab);
             }
-            // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
-            WebEvent::SearchSelection(_, query) => {
-                let url = format!("{}{}", SEARCH[self.settings.search].1, address::encode(&query));
-                let id = self.win.tabs.open_new_tab();
-                self.open(id, &url);
+            WebEvent::PageMenu(tab, at, items) => {
+                let ppp = ctx.pixels_per_point();
+                let at = self.web.on_screen(tab, at).map(|(x, y)| Pos2::new(x as f32, y as f32) / ppp);
+                self.open_menu_at(ctx, MenuKind::Page(tab, items), at);
             }
             WebEvent::Article(id) => self.pages.entry(id).or_default().article = true,
             WebEvent::Reading(id, on) => self.pages.entry(id).or_default().reading = on,
@@ -1835,6 +2057,7 @@ impl Aero {
                     if self.win.fullscreen.is_some() { self.apply(ctx, Action::Fullscreen); }
                 }
             }
+            // Hand the key to egui, where `chrome::shortcuts` picks it up this frame.
             WebEvent::Key(modifiers, key) => ctx.input_mut(|i| {
                 i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
             }),
@@ -2215,11 +2438,11 @@ fn only_links_and_page_files_are_opened() {
     assert_eq!(link_from_arg("--demo"), None);
     assert_eq!(link_from_arg("javascript:alert(1)"), None);
     assert_eq!(link_from_arg("missing-file.html"), None);
-    let page = std::env::temp_dir().join(format!("aero-link-test-{}.html", std::process::id()));
+    let page = std::env::temp_dir().join(format!("aero-link-test C# 50%-{}.html", std::process::id())); // both mean something in an address
     std::fs::write(&page, "<p>hi</p>").unwrap();
     let link = link_from_arg(&page.display().to_string()).unwrap();
     let _ = std::fs::remove_file(&page);
-    assert!(link.starts_with("file:///") && !link.contains('\\') && !link.contains('?'), "{link}");
+    assert!(link.starts_with("file:///") && !link.contains('\\') && !link.contains('?') && link.contains("C%23 50%25-"), "{link}");
 }
 
 #[cfg(test)]
@@ -2295,41 +2518,7 @@ fn never_file() -> std::path::PathBuf {
     web::data_dir().join("never-save.txt")
 }
 
-/// Copies the passwords from a file exported by Firefox into Aero, locked to this Windows account.
-fn import_logins(hwnd: isize) {
-    const TITLE: &str = "Import passwords from Firefox";
-    platform::info(
-        TITLE,
-        "First, in Firefox:\n\n1. Type about:logins in the address bar and press Enter.\n\
-         2. Click the three dots at the top right, then \"Export passwords\".\n3. Save the file.\n\n\
-         Then click OK here and pick that file.",
-    );
-    let Some(file) = platform::pick_file(hwnd, TITLE, "Exported passwords", "*.csv") else { return };
-    let new = std::fs::read_to_string(&file).ok().and_then(|t| logins::from_csv(&t));
-    let Some(new) = new.filter(|n| !n.is_empty()) else {
-        return platform::message(TITLE, "There are no passwords in that file that Aero can use. Nothing was changed.");
-    };
-    // Never overwrite saved passwords that couldn't be read.
-    let Ok(mut all) = load_logins() else {
-        return platform::message(TITLE, "Aero couldn't open the passwords it already has, so nothing was changed.");
-    };
-    let count = new.len();
-    logins::merge(&mut all, new);
-    if !save_logins(&all) {
-        return platform::message(TITLE, "Aero couldn't save the passwords. Nothing was changed.");
-    }
-    let delete = platform::ask(
-        TITLE,
-        &format!(
-            "{count} passwords are now in Aero, locked to your Windows account.\n\n\
-             The exported file can be read by anyone who opens it. Delete it now?\n\n{}",
-            file.display()
-        ),
-    );
-    if delete && std::fs::remove_file(&file).is_err() {
-        platform::message(TITLE, "The exported file couldn't be deleted. Please delete it yourself.");
-    }
-}
+const IMPORT_TITLE: &str = "Import passwords from Firefox";
 
 fn session_file() -> std::path::PathBuf {
     web::data_dir().join("session.txt")
@@ -2341,6 +2530,28 @@ fn icon_file(url: &str) -> Option<std::path::PathBuf> {
     let host = address::display_parts(url).0;
     let safe: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
     (!safe.is_empty() && url.starts_with("http")).then(|| web::data_dir().join("Icons").join(format!("{safe}.png")))
+}
+
+/// Each icon is named after a site you visited, so they go with the history; `keep` is the bookmarks'.
+fn forget_icons(dir: &std::path::Path, keep: &[std::path::PathBuf]) {
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if !keep.contains(&file) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+#[test]
+fn clearing_history_leaves_only_bookmarks_icons() {
+    let dir = std::env::temp_dir().join(format!("aero-icons-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["kept.example.png", "visited.example.png"] {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    forget_icons(&dir, &[dir.join("kept.example.png")]);
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(left, ["kept.example.png"]);
 }
 
 /// Site icons are drawn at 16 px; 32 keeps them sharp on zoomed screens. Also returns how
@@ -2452,6 +2663,9 @@ impl eframe::App for Aero {
         let front = self.windows().find(|w| platform::is_foreground(w.hwnd)).or(self.windows().find(|w| w.number == self.front)).map_or(0, |w| w.number);
         self.front = front;
         self.extension_arrived();
+        for (title, text) in platform::NOTICES.lock().unwrap().iter_mut().flat_map(|n| std::mem::take(&mut n.1)) {
+            self.asks.push_back(Ask { title, text, yes: "OK".into(), then: None, since: None, used: false });
+        }
         if std::mem::take(&mut self.side_changed) {
             self.find_side(&ctx);
         }
@@ -2507,6 +2721,7 @@ impl eframe::App for Aero {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        *platform::NOTICES.lock().unwrap() = None;
         self.close_settings();
         self.save_session();
         let_go();
@@ -2547,7 +2762,7 @@ impl Aero {
         }
         self.follow_drag(&ctx);
         if std::mem::take(&mut self.win.import) {
-            import_logins(self.win.hwnd);
+            self.import_logins();
         }
         if self.win.dragging && !ctx.input(|i| i.pointer.any_down()) {
             self.win.dragging = false;
@@ -2611,14 +2826,16 @@ impl Aero {
         let mut badges = HashMap::new();
         let mut sharing = Vec::new();
         for tab in self.win.tabs.tabs() {
-            let (bits, audio, unloaded) = self.web.status(tab.id);
+            let (bits, audio, _) = self.web.status(tab.id);
             let mut label = String::new();
             if bits & 1 != 0 { label.push_str("Mic "); }
             if bits & 2 != 0 { label.push_str("Cam "); }
             if bits & 4 != 0 { label.push_str("Screen "); }
-            if bits != 0 { sharing.push((tab.id, format!("{} · {}", label.trim(), address::display_parts(&tab.url).0))); }
+            if bits != 0 {
+                let on: Vec<&str> = [(1, "Microphone"), (2, "Camera"), (4, "Screen")].into_iter().filter(|(bit, _)| bits & bit != 0).map(|(_, name)| name).collect();
+                sharing.push((tab.id, format!("{} · {}", on.join(", "), address::display_parts(&tab.url).0)));
+            }
             if audio { label.push_str("Audio "); }
-            if unloaded && !tab.url.is_empty() && !self.win.tabs.is_active(tab.id) { label.push_str("Idle "); }
             if let Some((panel, _)) = self.sides.get(&tab.id) {
                 if !self.web.ready(*panel) { label.push_str("Loading panel… "); }
                 let (bits, sound, _) = self.web.status(*panel);
@@ -2684,15 +2901,15 @@ impl Aero {
         if !sharing.is_empty() && self.win.layout_page {
             let y = area.top() + if self.win.fullscreen.is_some() || inset { 0.0 } else { theme::ROW_H + self.win.bookmarks_h };
             let bar = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), 26.0));
-            ui.painter().rect_filled(bar, 0, egui::Color32::from_rgb(125, 39, 29));
+            // The row's colours the other way round: hard to miss, without a colour of its own.
+            ui.painter().rect_filled(bar, 0, palette.text);
             let label = format!("{}    ·    Stop sharing", sharing.iter().map(|s| s.1.as_str()).collect::<Vec<_>>().join("  |  "));
-            ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, label, theme::semibold(12.5), egui::Color32::WHITE);
+            ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, label, theme::semibold(12.5), palette.row);
             if ui.interact(bar, chrome::uid("stop-media"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                let choice = if sharing.len() == 1 { 1 } else {
-                    platform::menu(self.win.hwnd, &sharing.iter().map(|s| s.1.as_str()).collect::<Vec<_>>())
-                };
-                if let Some((id, _)) = sharing.get(choice.wrapping_sub(1)) {
-                    self.web.script(*id, "window.dispatchEvent(new Event('aero-stop-media'))");
+                if let [(id, _)] = sharing[..] {
+                    self.web.stop_sharing(id);
+                } else {
+                    self.open_menu(&ctx, MenuKind::Sharing(sharing.clone()));
                 }
             }
         }
@@ -2859,6 +3076,7 @@ impl Aero {
         self.show_settings(&ctx);
         self.show_save_offer(&ctx);
         self.show_menu(&ctx);
+        self.show_ask(&ctx);
     }
 }
 
@@ -2868,7 +3086,7 @@ fn link_from_arg(arg: &str) -> Option<String> {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         Some(arg.to_owned())
     } else if !arg.starts_with("--") && (lower.ends_with(".html") || lower.ends_with(".htm")) && std::path::Path::new(arg).is_file() {
-        std::fs::canonicalize(arg).ok().map(|p| format!("file:///{}", p.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/")))
+        std::fs::canonicalize(arg).ok().map(|p| format!("file:///{}", p.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/").replace('%', "%25").replace('#', "%23")))
     } else {
         None
     }
@@ -2899,7 +3117,7 @@ fn install_crash_log() {
         });
         default(info);
         let_go(); // Aero can be opened again while the message is still up
-        platform::message(
+        platform::plain_message(
             "Aero closed because of a problem",
             &format!("Sorry. Your tabs are saved and will come back when you open Aero again.\n\nDetails: {}", log.display()),
         );

@@ -91,6 +91,21 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Hover tips in Aero's greys, like its menus.
+pub fn style_tips(ctx: &egui::Context) {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        let pal = Palette::for_theme(theme);
+        ctx.style_mut_of(theme, |s| {
+            s.visuals.window_fill = if theme == egui::Theme::Dark { pal.pill } else { pal.row };
+            s.visuals.window_stroke = egui::Stroke::new(1.0, pal.line);
+            s.visuals.menu_corner_radius = 8.into();
+            s.visuals.popup_shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(70) };
+            s.visuals.widgets.noninteractive.fg_stroke.color = pal.text;
+            s.text_styles.insert(egui::TextStyle::Body, regular(12.0));
+        });
+    }
+}
+
 /// How light a colour looks to the eye (WCAG relative luminance), 0 (black) to 1 (white).
 pub fn luminance(c: Color32) -> f32 {
     let ch = |v: u8| {
